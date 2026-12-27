@@ -43,6 +43,31 @@ cp -f /root/samsung_m326b_source/drivers/usb/gadget/function/u_ether.c ${KERNEL_
 cp -f /root/samsung_m326b_source/drivers/misc/mediatek/eccci/hif/ccci_hif_cldma.c ${KERNEL_DIR}/drivers/misc/mediatek/eccci/hif/ccci_hif_cldma.c
 cp -f /root/samsung_m326b_source/drivers/misc/mediatek/ccmni/ccmni.c ${KERNEL_DIR}/drivers/misc/mediatek/ccmni/ccmni.c
 cp -f /root/samsung_m326b_source/arch/arm64/configs/a32x_defconfig ${KERNEL_DIR}/arch/arm64/configs/a32x_defconfig
+cp -f /root/samsung_m326b_source/net/sched/sch_fq_pie.c ${KERNEL_DIR}/net/sched/sch_fq_pie.c
+cp -f /root/samsung_m326b_source/net/sched/act_ctinfo.c ${KERNEL_DIR}/net/sched/act_ctinfo.c
+cp -f /root/samsung_m326b_source/net/sched/Kconfig ${KERNEL_DIR}/net/sched/Kconfig
+cp -f /root/samsung_m326b_source/net/sched/Makefile ${KERNEL_DIR}/net/sched/Makefile
+cp -f /root/samsung_m326b_source/include/uapi/linux/pkt_sched.h ${KERNEL_DIR}/include/uapi/linux/pkt_sched.h
+cp -f /root/samsung_m326b_source/include/uapi/linux/tc_act/tc_ctinfo.h ${KERNEL_DIR}/include/uapi/linux/tc_act/tc_ctinfo.h
+cp -f /root/samsung_m326b_source/include/net/tc_act/tc_ctinfo.h ${KERNEL_DIR}/include/net/tc_act/tc_ctinfo.h
+cp -f /root/samsung_m326b_source/include/linux/tcp.h ${KERNEL_DIR}/include/linux/tcp.h
+cp -f /root/samsung_m326b_source/include/net/inet_connection_sock.h ${KERNEL_DIR}/include/net/inet_connection_sock.h
+cp -f /root/samsung_m326b_source/include/net/tcp.h ${KERNEL_DIR}/include/net/tcp.h
+cp -f /root/samsung_m326b_source/include/uapi/linux/inet_diag.h ${KERNEL_DIR}/include/uapi/linux/inet_diag.h
+cp -f /root/samsung_m326b_source/net/dccp/input.c ${KERNEL_DIR}/net/dccp/input.c
+cp -f /root/samsung_m326b_source/net/dccp/timer.c ${KERNEL_DIR}/net/dccp/timer.c
+cp -f /root/samsung_m326b_source/net/ipv4/Kconfig ${KERNEL_DIR}/net/ipv4/Kconfig
+cp -f /root/samsung_m326b_source/net/ipv4/Makefile ${KERNEL_DIR}/net/ipv4/Makefile
+cp -f /root/samsung_m326b_source/net/ipv4/tcp.c ${KERNEL_DIR}/net/ipv4/tcp.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_bbr2.c ${KERNEL_DIR}/net/ipv4/tcp_bbr2.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_dctcp.c ${KERNEL_DIR}/net/ipv4/tcp_dctcp.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_dctcp.h ${KERNEL_DIR}/net/ipv4/tcp_dctcp.h
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_input.c ${KERNEL_DIR}/net/ipv4/tcp_input.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_ipv4.c ${KERNEL_DIR}/net/ipv4/tcp_ipv4.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_output.c ${KERNEL_DIR}/net/ipv4/tcp_output.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_rate.c ${KERNEL_DIR}/net/ipv4/tcp_rate.c
+cp -f /root/samsung_m326b_source/net/ipv4/tcp_timer.c ${KERNEL_DIR}/net/ipv4/tcp_timer.c
+cp -f /root/samsung_m326b_source/net/ipv6/tcp_ipv6.c ${KERNEL_DIR}/net/ipv6/tcp_ipv6.c
 
 touch .scmversion
 
@@ -78,6 +103,9 @@ inject_opt "CONFIG_NET_SCH_FQ" "y"
 inject_opt "CONFIG_NET_SCH_FQ_CODEL" "y"
 inject_opt "CONFIG_DEFAULT_FQ" "n"
 inject_opt "CONFIG_DEFAULT_FQ_CODEL" "y"
+inject_opt "CONFIG_NET_SCH_FQ_PIE" "y"
+inject_opt "CONFIG_NET_ACT_CTINFO" "y"
+inject_opt "CONFIG_TCP_CONG_BBR2" "y"
 inject_opt "CONFIG_DEFAULT_NET_SCH" '"fq_codel"'
 inject_opt "CONFIG_NET_SCH_CODEL" "y"
 inject_opt "CONFIG_NET_SCH_CAKE" "y"
