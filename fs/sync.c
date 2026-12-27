@@ -18,6 +18,7 @@
 #include <linux/backing-dev.h>
 #include <linux/kobject.h>
 #include <linux/sysfs.h>
+#include <linux/reboot.h>
 #include "internal.h"
 
 #define VALID_FLAGS (SYNC_FILE_RANGE_WAIT_BEFORE|SYNC_FILE_RANGE_WRITE| \
@@ -409,14 +410,32 @@ static struct attribute_group dyn_fsync_attr_group = {
 	.attrs = dyn_fsync_attrs,
 };
 
+static int dynamic_fsync_reboot_cb(struct notifier_block *nb,
+				   unsigned long action, void *data)
+{
+	if (dynamic_fsync_active) {
+		dynamic_fsync_active = false;
+		emergency_sync();
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block dynamic_fsync_reboot_nb = {
+	.notifier_call = dynamic_fsync_reboot_cb,
+};
+
 static int __init dynamic_fsync_init(void)
 {
 	struct kobject *dyn_fsync_kobj;
+	int ret;
 
 	dyn_fsync_kobj = kobject_create_and_add("dyn_fsync", kernel_kobj);
 	if (!dyn_fsync_kobj)
 		return -ENOMEM;
 
-	return sysfs_create_group(dyn_fsync_kobj, &dyn_fsync_attr_group);
+	ret = sysfs_create_group(dyn_fsync_kobj, &dyn_fsync_attr_group);
+	if (!ret)
+		register_reboot_notifier(&dynamic_fsync_reboot_nb);
+	return ret;
 }
 late_initcall(dynamic_fsync_init);

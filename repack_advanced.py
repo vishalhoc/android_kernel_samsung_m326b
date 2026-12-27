@@ -2,7 +2,7 @@ import os
 import subprocess
 import sys
 
-workdir = "/build/repack_final"
+workdir = "/root/m326b_repack"
 os.makedirs(workdir, exist_ok=True)
 os.chdir(workdir)
 
@@ -16,7 +16,7 @@ print("=== 1. Unpacking stock_boot.img ===")
 subprocess.run(["magiskboot", "unpack", "/mnt/i/Kernel_Project/stock_boot.img"], check=True)
 
 print("=== 2. Replacing kernel Image ===")
-subprocess.run(["cp", "/build/kernel_out/arch/arm64/boot/Image", "./kernel"], check=True)
+subprocess.run(["cp", "/root/m326b_out/arch/arm64/boot/Image", "./kernel"], check=True)
 
 print("=== 3. Inverting and setting boot-level ADB properties ===")
 build_prop = """ro.product.bootimage.brand=samsung
@@ -195,7 +195,7 @@ on property:sys.boot_completed=1
     write /proc/sys/net/core/optmem_max 2097152
     write /proc/sys/net/ipv4/tcp_rmem "4096 87380 67108864"
     write /proc/sys/net/ipv4/tcp_wmem "4096 65536 67108864"
-    write /proc/sys/net/core/netdev_max_backlog 65536
+    write /proc/sys/net/core/netdev_max_backlog 8192
     write /proc/sys/net/core/somaxconn 8192
     write /proc/sys/net/ipv4/tcp_max_syn_backlog 8192
     write /proc/sys/net/ipv4/tcp_max_tw_buckets 2000000
@@ -265,7 +265,6 @@ on property:sys.boot_completed=1
     exec u:r:magisk:s0 root root -- /system/bin/iptables -I INPUT -i rndis+ -p tcp --dport 5555 -j ACCEPT
 
     # Universal Dual-Stack TCP MSS Clamping to PMTU on FORWARD & POSTROUTING
-    exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -I FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
     exec u:r:magisk:s0 root root -- /system/bin/ip6tables -t mangle -I FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
     exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o rmnet+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
     exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o v4-rmnet+ -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
@@ -275,16 +274,16 @@ on property:sys.boot_completed=1
 
     # High-Performance 5G SA TCP Stack & BBR Window Sizing
     write /proc/sys/net/ipv4/tcp_timestamps 1
-    write /proc/sys/net/ipv4/tcp_rmem "4096 262144 33554432"
-    write /proc/sys/net/ipv4/tcp_wmem "4096 262144 33554432"
+    write /proc/sys/net/ipv4/tcp_rmem "4096 262144 16777216"
+    write /proc/sys/net/ipv4/tcp_wmem "4096 131072 8388608"
     write /proc/sys/net/core/rmem_max 67108864
     write /proc/sys/net/core/wmem_max 67108864
-    write /proc/sys/net/core/netdev_max_backlog 65536
+    write /proc/sys/net/core/netdev_max_backlog 8192
     write /proc/sys/net/core/default_qdisc fq_codel
 
     # Dual-Stack TTL & Hop Limit Normalization on WAN (Bypass carrier hotspot caps - NEVER alter ICMPv6!)
-    exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o rmnet+ -j TTL --ttl-set 64
-    exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o v4-rmnet+ -j TTL --ttl-set 64
+    exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o rmnet+ ! -d 224.0.0.0/4 -j TTL --ttl-set 64
+    exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o v4-rmnet+ ! -d 224.0.0.0/4 -j TTL --ttl-set 64
     exec u:r:magisk:s0 root root -- /system/bin/iptables -t mangle -A POSTROUTING -o ccmni+ -j TTL --ttl-set 64
     exec u:r:magisk:s0 root root -- /system/bin/ip6tables -t mangle -A POSTROUTING -o rmnet+ -p tcp -j HL --hl-set 64
     exec u:r:magisk:s0 root root -- /system/bin/ip6tables -t mangle -A POSTROUTING -o rmnet+ -p udp -j HL --hl-set 64
@@ -407,7 +406,7 @@ on property:sys.boot_completed=1
 
     # Dynamic Fsync & USB Fast Charging Overdrive
     chmod 0666 /sys/kernel/dyn_fsync/Dyn_fsync_active
-    write /sys/kernel/dyn_fsync/Dyn_fsync_active 1
+    write /sys/kernel/dyn_fsync/Dyn_fsync_active 0
     chmod 0666 /sys/class/power_supply/battery/batt_high_current_usb
     write /sys/class/power_supply/battery/batt_high_current_usb 1
 
@@ -442,39 +441,8 @@ while true; do
         ip6tables -I INPUT -p tcp --dport 5555 -j ACCEPT 2>/dev/null
     fi
 
-    # 1. Permanent IPv4 & IPv6 TCPMSS Clamping on Forwarding (Prevents MTU Black Holes)
-    if ! iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
-        iptables -t mangle -I FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-    fi
-    if ! ip6tables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
-        ip6tables -t mangle -I FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null
-    fi
-
-    # 2. Transmit Packet Steering (XPS) Core Affinity
-    for dev in rmnet0 rmnet1; do
-        if [ -d /sys/class/net/$dev ]; then
-            [ "$(cat /sys/class/net/$dev/queues/tx-0/xps_cpus 2>/dev/null)" != "3f" ] && echo 3f > /sys/class/net/$dev/queues/tx-0/xps_cpus 2>/dev/null
-            [ "$(cat /sys/class/net/$dev/queues/tx-1/xps_cpus 2>/dev/null)" != "c0" ] && echo c0 > /sys/class/net/$dev/queues/tx-1/xps_cpus 2>/dev/null
-            [ "$(cat /sys/class/net/$dev/queues/rx-0/rps_cpus 2>/dev/null)" != "fc" ] && echo fc > /sys/class/net/$dev/queues/rx-0/rps_cpus 2>/dev/null
-            [ "$(cat /sys/class/net/$dev/queues/rx-0/rps_flow_cnt 2>/dev/null)" != "4096" ] && echo 4096 > /sys/class/net/$dev/queues/rx-0/rps_flow_cnt 2>/dev/null
-        fi
-    done
-
-    # 3. USB Tethering & Wi-Fi Hotspot Multicore Steering & Flow Affinity (RFS)
-    for dev in rndis0 swlan0 eth0 eth1; do
-        if [ -d /sys/class/net/$dev ]; then
-            for q in /sys/class/net/$dev/queues/tx-*; do
-                [ -d "$q" ] && [ "$(cat $q/xps_cpus 2>/dev/null)" != "fc" ] && echo fc > $q/xps_cpus 2>/dev/null
-            done
-            for q in /sys/class/net/$dev/queues/rx-*; do
-                [ -d "$q" ] && [ "$(cat $q/rps_flow_cnt 2>/dev/null)" != "4096" ] && echo 4096 > $q/rps_flow_cnt 2>/dev/null
-                [ -d "$q" ] && [ "$(cat $q/rps_cpus 2>/dev/null)" != "fc" ] && echo fc > $q/rps_cpus 2>/dev/null
-            done
-        fi
-    done
-
-    # 4. TCP Stack & Timestamps Enforcement
-    [ "$(cat /proc/sys/net/ipv4/tcp_timestamps 2>/dev/null)" != "1" ] && echo 1 > /proc/sys/net/ipv4/tcp_timestamps 2>/dev/null
+    # Network tuning (TCPMSS, TTL, tcp_timestamps, RPS/XPS, AQM) is owned by galaxy_suite_companion
+    # and GalaxyNetMaster so early ADB watchdog never conflicts with user overrides.
 
     sleep 3
 done
@@ -503,7 +471,7 @@ subprocess.run(["rm", "boot.img"], check=True)
 
 subprocess.run(["cp", "boot_advanced_m326b.img", "/mnt/i/Kernel_Project/boot_advanced_m326b.img"], check=True)
 subprocess.run(["cp", "boot_advanced_m326b.tar.md5", "/mnt/i/Kernel_Project/boot_advanced_m326b.tar.md5"], check=True)
-subprocess.run(["cp", "boot_advanced_m326b.img", "/build/output_advanced/boot_advanced_m326b.img"], check=True)
-subprocess.run(["cp", "boot_advanced_m326b.tar.md5", "/build/output_advanced/boot_advanced_m326b.tar.md5"], check=True)
+subprocess.run(["cp", "boot_advanced_m326b.img", "/root/m326b_output/boot_advanced_m326b.img"], check=True)
+subprocess.run(["cp", "boot_advanced_m326b.tar.md5", "/root/m326b_output/boot_advanced_m326b.tar.md5"], check=True)
 
 print("=== SUCCESS: boot_advanced_m326b.img and boot_advanced_m326b.tar.md5 generated ===")

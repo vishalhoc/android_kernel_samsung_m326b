@@ -32,13 +32,14 @@ export KCFLAGS="-w"
 export CONFIG_SECTION_MISMATCH_WARN_ONLY=y
 
 KERNEL_DIR=/build/kernel/samsung/m326b
-OUT_DIR=/build/kernel_out
-OUTPUT_DIR=/build/output_advanced
+OUT_DIR=/root/m326b_out
+OUTPUT_DIR=/root/m326b_output
 
 mkdir -p "${OUT_DIR}" "${OUTPUT_DIR}"
 cd "${KERNEL_DIR}"
 cp -f /root/samsung_m326b_source/fs/sync.c ${KERNEL_DIR}/fs/sync.c
 cp -f /root/samsung_m326b_source/drivers/usb/gadget/function/rndis.c ${KERNEL_DIR}/drivers/usb/gadget/function/rndis.c
+cp -f /root/samsung_m326b_source/drivers/usb/gadget/function/u_ether.c ${KERNEL_DIR}/drivers/usb/gadget/function/u_ether.c
 cp -f /root/samsung_m326b_source/drivers/misc/mediatek/eccci/hif/ccci_hif_cldma.c ${KERNEL_DIR}/drivers/misc/mediatek/eccci/hif/ccci_hif_cldma.c
 cp -f /root/samsung_m326b_source/drivers/misc/mediatek/ccmni/ccmni.c ${KERNEL_DIR}/drivers/misc/mediatek/ccmni/ccmni.c
 cp -f /root/samsung_m326b_source/arch/arm64/configs/a32x_defconfig ${KERNEL_DIR}/arch/arm64/configs/a32x_defconfig
@@ -75,8 +76,9 @@ inject_opt "CONFIG_TCP_CONG_DCTCP" "y"
 inject_opt "CONFIG_TCP_CONG_ILLINOIS" "y"
 inject_opt "CONFIG_NET_SCH_FQ" "y"
 inject_opt "CONFIG_NET_SCH_FQ_CODEL" "y"
-inject_opt "CONFIG_DEFAULT_FQ" "y"
-inject_opt "CONFIG_DEFAULT_NET_SCH" '"fq"'
+inject_opt "CONFIG_DEFAULT_FQ" "n"
+inject_opt "CONFIG_DEFAULT_FQ_CODEL" "y"
+inject_opt "CONFIG_DEFAULT_NET_SCH" '"fq_codel"'
 inject_opt "CONFIG_NET_SCH_CODEL" "y"
 inject_opt "CONFIG_NET_SCH_CAKE" "y"
 inject_opt "CONFIG_NET_SCH_TBF" "y"
@@ -222,6 +224,18 @@ inject_opt "CONFIG_USB_CONFIGFS_F_UAC2" "y"
 
 # 9. Localversion align
 inject_opt "CONFIG_LOCALVERSION" '"-27095505"'
+
+
+# 10. Low-jitter & perf cleanup (disable debug overhead, align IO scheduler)
+inject_opt "CONFIG_DEBUG_LIST" "n"
+inject_opt "CONFIG_SLUB_DEBUG_ON" "n"
+inject_opt "CONFIG_PAGE_OWNER" "n"
+inject_opt "CONFIG_SDFAT_DEBUG" "y"
+inject_opt "CONFIG_SDFAT_DBG_MSG" "n"
+inject_opt "CONFIG_NTFS_DEBUG" "n"
+inject_opt "CONFIG_DEFAULT_NOOP" "y"
+inject_opt "CONFIG_DEFAULT_CFQ" "n"
+inject_opt "CONFIG_DEFAULT_IOSCHED" '"noop"'
 
 # Resolve dependencies cleanly
 make -C "${KERNEL_DIR}" O="${OUT_DIR}" olddefconfig

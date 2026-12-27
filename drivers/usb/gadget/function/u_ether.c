@@ -799,7 +799,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	bool			multi_pkt_xfer = false;
 	uint32_t		max_size = 0;
 	static unsigned long okCnt, busyCnt;
-	static DEFINE_RATELIMIT_STATE(ratelimit1, 1 * HZ, 2);
+	static unsigned long last_usb_boost_jiffies;
 	static DEFINE_RATELIMIT_STATE(ratelimit2, 1 * HZ, 2);
 	static DEFINE_RATELIMIT_STATE(ratelimit3, 1 * HZ, 2);
 	struct iphdr *iph;
@@ -913,7 +913,8 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 			return -ENOMEM;
 		}
 	}
-	if (__ratelimit(&ratelimit1)) {
+	if (time_after(jiffies, last_usb_boost_jiffies + HZ)) {
+		last_usb_boost_jiffies = jiffies;
 #ifdef CONFIG_MEDIATEK_SOLUTION
 		usb_boost();
 #endif
@@ -1386,7 +1387,7 @@ struct net_device *gether_setup_name_default(const char *netname)
 	/* network device setup */
 	if (rndis_gso) {
 		net->features |= NETIF_F_GSO | NETIF_F_SG;
-	net->vlan_features |= NETIF_F_GSO | NETIF_F_SG;
+		net->vlan_features |= NETIF_F_GSO | NETIF_F_SG;
 		net->hw_features |= NETIF_F_GSO | NETIF_F_SG;
 	}
 
