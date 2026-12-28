@@ -16,6 +16,7 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/module.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -66,10 +67,12 @@ struct f_mbim_opts {
 
 struct f_mbim {
 	struct usb_function	func;
+	struct kref		ref;
 	struct net_device	*net;
 	u8			ctrl_id;
 	u8			data_id;
 	bool			data_active;
+	bool			closing;
 	bool			is_ntb32;
 	u32			ntb_input_size;
 	u16			max_dgram_size;
@@ -374,7 +377,7 @@ static void mbim_do_notify(struct f_mbim *mbim)
 		return;
 
 	spin_lock_irqsave(&mbim->ctrl_lock, flags);
-	if (mbim->notify_busy || atomic_read(&mbim->notify_pending) <= 0) {
+	if (mbim->closing || mbim->notify_busy || atomic_read(&mbim->notify_pending) <= 0) {
 		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
 		return;
 	}
@@ -420,6 +423,13 @@ static void mbim_ep0_cmd_complete(struct usb_ep *ep, struct usb_request *req)
 	if (req->status != 0 || req->actual == 0 || req->actual > MBIM_MAX_CTRL_MSG)
 		return;
 
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	if (mbim->closing) {
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+
 	msg = kmalloc(sizeof(*msg) + req->actual, GFP_ATOMIC);
 	if (!msg)
 		return;
@@ -454,16 +464,31 @@ static void mbim_ep0_rsp_complete(struct usb_ep *ep, struct usb_request *req)
 /*-------------------------------------------------------------------------*/
 /* /dev/mbim_ctrl file operations */
 
+static void mbim_kfree_release(struct kref *kref)
+{
+	struct f_mbim *mbim = container_of(kref, struct f_mbim, ref);
+
+	mbim_clear_ctrl_queues(mbim);
+	kfree(mbim);
+}
+
+static inline void mbim_put(struct f_mbim *mbim)
+{
+	if (mbim)
+		kref_put(&mbim->ref, mbim_kfree_release);
+}
+
 static int mbim_ctrl_open(struct inode *inode, struct file *file)
 {
 	int ret = 0;
 
 	mutex_lock(&mbim_dev_mutex);
-	if (!g_mbim) {
+	if (!g_mbim || g_mbim->closing) {
 		ret = -ENODEV;
 	} else if (g_mbim->ctrl_open) {
 		ret = -EBUSY;
 	} else {
+		kref_get(&g_mbim->ref);
 		g_mbim->ctrl_open = true;
 		file->private_data = g_mbim;
 	}
@@ -475,12 +500,15 @@ static int mbim_ctrl_release(struct inode *inode, struct file *file)
 {
 	struct f_mbim *mbim = file->private_data;
 
+	if (!mbim)
+		return 0;
+	file->private_data = NULL;
+
 	mutex_lock(&mbim_dev_mutex);
-	if (mbim) {
-		mbim->ctrl_open = false;
-		mbim_clear_ctrl_queues(mbim);
-	}
+	mbim->ctrl_open = false;
+	mbim_clear_ctrl_queues(mbim);
 	mutex_unlock(&mbim_dev_mutex);
+	mbim_put(mbim);
 	return 0;
 }
 
@@ -488,7 +516,7 @@ static ssize_t mbim_ctrl_read(struct file *file, char __user *buf,
 			      size_t count, loff_t *ppos)
 {
 	struct f_mbim *mbim = file->private_data;
-	struct mbim_ctrl_msg *msg;
+	struct mbim_ctrl_msg *msg = NULL;
 	unsigned long flags;
 	ssize_t ret;
 
@@ -497,10 +525,14 @@ static ssize_t mbim_ctrl_read(struct file *file, char __user *buf,
 
 	for (;;) {
 		spin_lock_irqsave(&mbim->ctrl_lock, flags);
+		if (mbim->closing) {
+			spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+			return 0; /* EOF on gadget unbind/mode switch */
+		}
 		if (!list_empty(&mbim->cmd_queue)) {
 			msg = list_first_entry(&mbim->cmd_queue,
 					       struct mbim_ctrl_msg, list);
-			list_del(&msg->list);
+			list_del_init(&msg->list);
 			mbim->cmd_qlen--;
 			spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
 			break;
@@ -510,6 +542,7 @@ static ssize_t mbim_ctrl_read(struct file *file, char __user *buf,
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(mbim->ctrl_wq,
+					       mbim->closing ||
 					       !list_empty(&mbim->cmd_queue));
 		if (ret)
 			return ret;
@@ -550,6 +583,11 @@ static ssize_t mbim_ctrl_write(struct file *file, const char __user *buf,
 	}
 
 	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	if (mbim->closing) {
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+		kfree(msg);
+		return -ENODEV;
+	}
 	if (mbim->rsp_qlen >= MBIM_CTRL_QUEUE_LIMIT) {
 		struct mbim_ctrl_msg *old = list_first_entry(&mbim->rsp_queue,
 							     struct mbim_ctrl_msg, list);
@@ -576,7 +614,9 @@ static unsigned int mbim_ctrl_poll(struct file *file, poll_table *wait)
 		return POLLERR;
 	poll_wait(file, &mbim->ctrl_wq, wait);
 	spin_lock_irqsave(&mbim->ctrl_lock, flags);
-	if (!list_empty(&mbim->cmd_queue))
+	if (mbim->closing)
+		mask = POLLHUP | POLLERR;
+	else if (!list_empty(&mbim->cmd_queue))
 		mask |= POLLIN | POLLRDNORM;
 	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
 	return mask;
@@ -888,21 +928,28 @@ static void mbim_net_setup(struct net_device *net)
 
 static void mbim_free_io_reqs(struct f_mbim *mbim)
 {
+	struct list_head tx_tmp, rx_tmp;
 	struct usb_request *req, *tmp;
 	unsigned long flags;
 
+	INIT_LIST_HEAD(&tx_tmp);
+	INIT_LIST_HEAD(&rx_tmp);
+
 	spin_lock_irqsave(&mbim->io_lock, flags);
-	list_for_each_entry_safe(req, tmp, &mbim->tx_reqs, list) {
+	list_splice_init(&mbim->tx_reqs, &tx_tmp);
+	list_splice_init(&mbim->rx_reqs, &rx_tmp);
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+
+	list_for_each_entry_safe(req, tmp, &tx_tmp, list) {
 		list_del(&req->list);
 		kfree(req->buf);
 		usb_ep_free_request(mbim->in_ep, req);
 	}
-	list_for_each_entry_safe(req, tmp, &mbim->rx_reqs, list) {
+	list_for_each_entry_safe(req, tmp, &rx_tmp, list) {
 		list_del(&req->list);
 		kfree(req->buf);
 		usb_ep_free_request(mbim->out_ep, req);
 	}
-	spin_unlock_irqrestore(&mbim->io_lock, flags);
 }
 
 static int mbim_alloc_io_reqs(struct f_mbim *mbim)
@@ -940,6 +987,8 @@ static int mbim_alloc_io_reqs(struct f_mbim *mbim)
 	return 0;
 err:
 	mbim_free_io_reqs(mbim);
+	INIT_LIST_HEAD(&mbim->tx_reqs);
+	INIT_LIST_HEAD(&mbim->rx_reqs);
 	return -ENOMEM;
 }
 
@@ -1278,6 +1327,12 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 	}
 
 	mutex_lock(&mbim_dev_mutex);
+	{
+		unsigned long flags;
+		spin_lock_irqsave(&mbim->ctrl_lock, flags);
+		mbim->closing = false;
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+	}
 	g_mbim = mbim;
 	mbim->misc.minor = MISC_DYNAMIC_MINOR;
 	mbim->misc.name = "mbim_ctrl";
@@ -1293,11 +1348,27 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 static void mbim_unbind(struct usb_configuration *c, struct usb_function *f)
 {
 	struct f_mbim *mbim = func_to_mbim(f);
+	struct f_mbim_opts *opts = container_of(f->fi, struct f_mbim_opts, func_inst);
+	unsigned long flags;
 
-	mbim->data_active = false;
-	netif_carrier_off(mbim->net);
-	netif_stop_queue(mbim->net);
+	/* 1. Stop data & endpoints first before freeing any request buffers */
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	mbim->closing = true;
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+	wake_up_interruptible_all(&mbim->ctrl_wq);
 
+	mbim_disable(f);
+
+	/* 2. Detach net_device private pointer so mbim_net_xmit never sees freed mbim */
+	mutex_lock(&opts->lock);
+	if (opts->net) {
+		struct f_mbim **priv = netdev_priv(opts->net);
+		if (*priv == mbim)
+			*priv = NULL;
+	}
+	mutex_unlock(&opts->lock);
+
+	/* 3. Unregister /dev/mbim_ctrl so no new open() can attach */
 	mutex_lock(&mbim_dev_mutex);
 	if (mbim->misc_registered) {
 		misc_deregister(&mbim->misc);
@@ -1309,6 +1380,8 @@ static void mbim_unbind(struct usb_configuration *c, struct usb_function *f)
 
 	mbim_clear_ctrl_queues(mbim);
 	mbim_free_io_reqs(mbim);
+	INIT_LIST_HEAD(&mbim->tx_reqs);
+	INIT_LIST_HEAD(&mbim->rx_reqs);
 
 	if (mbim->notify_req) {
 		kfree(mbim->notify_req->buf);
@@ -1419,7 +1492,7 @@ static void mbim_free(struct usb_function *f)
 	struct f_mbim *mbim = func_to_mbim(f);
 	struct f_mbim_opts *opts = container_of(f->fi, struct f_mbim_opts, func_inst);
 
-	kfree(mbim);
+	mbim_put(mbim);
 	mutex_lock(&opts->lock);
 	opts->refcnt--;
 	mutex_unlock(&opts->lock);
@@ -1434,6 +1507,7 @@ static struct usb_function *mbim_alloc(struct usb_function_instance *fi)
 	if (!mbim)
 		return ERR_PTR(-ENOMEM);
 
+	kref_init(&mbim->ref);
 	spin_lock_init(&mbim->io_lock);
 	spin_lock_init(&mbim->ctrl_lock);
 	init_waitqueue_head(&mbim->ctrl_wq);
