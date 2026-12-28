@@ -267,11 +267,12 @@ int fsg_lun_open(struct fsg_lun *curlun, const char *filename)
 	min_sectors = 1;
 	if (curlun->cdrom) {
 		min_sectors = 300;	/* Smallest track is 300 frames */
-		if (num_sectors >= 256*60*75) {
-			num_sectors = 256*60*75 - 1;
+		/* Support DVD/Windows 10/11 ISOs (>2.2 GiB): READ(10)/TOC(LBA) carry u32 LBAs. */
+		if (num_sectors > U32_MAX) {
+			num_sectors = U32_MAX;
 			LINFO(curlun, "file too big: %s\n", filename);
-			LINFO(curlun, "using only first %d blocks\n",
-					(int) num_sectors);
+			LINFO(curlun, "using only first %u blocks\n",
+					(unsigned int) num_sectors);
 		}
 	}
 	if (num_sectors < min_sectors) {
@@ -318,6 +319,9 @@ EXPORT_SYMBOL_GPL(fsg_lun_fsync_sub);
 void store_cdrom_address(u8 *dest, int msf, u32 addr)
 {
 	if (msf) {
+		/* Clamp legacy MSF encoding to 255:59:74 to avoid u8 minutes wrap */
+		if (addr >= 256*60*75)
+			addr = 256*60*75 - 1;
 		/* Convert to Minutes-Seconds-Frames */
 		addr >>= 2;		/* Convert to 2048-byte frames */
 		addr += 2*75;		/* Lead-in occupies 2 seconds */
