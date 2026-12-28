@@ -812,7 +812,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	unsigned int frag_cnt = 0, frag_idx = 0, frag_data_len = 0, frag_total_len = 0;
 	char *frag_data_addr;
 
-	if (ip_debug)
+	if (ip_debug && skb)
 		if ((ip_debug_ratelimit && __ratelimit(&ratelimit3)) ||
 			!ip_debug_ratelimit) {
 			iph = skb->encapsulation ? inner_ip_hdr(skb) : ip_hdr(skb);
@@ -820,7 +820,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 				iph->tot_len, iph->id);
 		}
 
-	if (uether_tx_profile) {
+	if (uether_tx_profile && skb) {
 		#ifdef CONFIG_64BIT
 		if (!tx_profile_start) {
 			starttime = ktime_get();
