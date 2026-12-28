@@ -10,7 +10,8 @@
  *
  * Data plane: mbim0 (ARPHRD_NONE raw-IP net_device)
  *   - Wraps raw IPv4/IPv6 packets inside NTB16 (IPS0) or NTB32 (ips0)
- *   - NTB size capped at 16384 bytes (fits MTK mtu3 GPD_BUF_SIZE=65532 safely)
+ *   - Default NTB size 61440 bytes (60 KB, strictly < MTK mtu3 GPD_BUF_SIZE=65532)
+ *   - Adaptive zero-latency TX aggregator + live stats + full EP0 NTB/MTU negotiation
  *
  * Licensed under GPLv2.
  */
@@ -42,14 +43,16 @@
 #include <asm/unaligned.h>
 
 #define MBIM_MAX_CTRL_MSG	4096
-#define MBIM_CTRL_QUEUE_LIMIT	16
-#define MBIM_NTB_IN_SIZE	32768
-#define MBIM_NTB_OUT_SIZE	32768
+#define MBIM_CTRL_QUEUE_LIMIT	32
+#define MBIM_NTB_IN_SIZE	61440
+#define MBIM_NTB_OUT_SIZE	61440
 #define MBIM_NTB_MIN_SIZE	2048
 #define MBIM_DEFAULT_MTU	1500
-#define MBIM_MAX_DGRAMS		32
+#define MBIM_MAX_DGRAMS		48
 #define MBIM_QDEPTH		32
-#define MBIM_DEFAULT_AGG_US	150
+#define MBIM_DEFAULT_AGG_US	2000
+#define MBIM_DEFAULT_EXT_VER	0x0400
+#define MBIM_MAX_NDP_CHAIN	16
 
 #define MBIM_USB_REQ_RESET_FUNCTION	0x05
 
@@ -65,6 +68,7 @@ struct f_mbim_opts {
 	bool				bound;
 	u16				ext_version;
 	u32				agg_us;
+	u32				max_ntb_size;
 	struct mutex			lock;
 	int				refcnt;
 };
@@ -79,9 +83,17 @@ struct f_mbim {
 	bool			closing;
 	bool			is_ntb32;
 	u32			ntb_input_size;
+	u16			ntb_in_max_dgrams;
 	u16			max_dgram_size;
 	u16			tx_seq;
 	u32			agg_us;
+	u32			max_ntb_size;
+
+	/* Live diagnostics (read via configfs stats attr) */
+	atomic64_t		stat_tx_ntbs;
+	atomic64_t		stat_tx_dgrams;
+	atomic64_t		stat_rx_ntbs;
+	atomic64_t		stat_rx_dgrams;
 
 	struct usb_ep		*notify_ep;
 	struct usb_request	*notify_req;
@@ -177,8 +189,8 @@ static struct usb_cdc_mbim_extended_desc mbim_ext_desc = {
 	.bLength			= sizeof(mbim_ext_desc),
 	.bDescriptorType		= USB_DT_CS_INTERFACE,
 	.bDescriptorSubType		= USB_CDC_MBIM_EXTENDED_TYPE,
-	.bcdMBIMExtendedVersion		= cpu_to_le16(0x0100),
-	.bMaxOutstandingCommandMessages	= 16,
+	.bcdMBIMExtendedVersion		= cpu_to_le16(MBIM_DEFAULT_EXT_VER),
+	.bMaxOutstandingCommandMessages	= MBIM_CTRL_QUEUE_LIMIT,
 	.wMTU				= cpu_to_le16(MBIM_DEFAULT_MTU),
 };
 
@@ -464,6 +476,45 @@ static void mbim_ep0_cmd_complete(struct usb_ep *ep, struct usb_request *req)
 	wake_up_interruptible(&mbim->ctrl_wq);
 }
 
+static void mbim_ep0_set_ntb_size_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	u32 sz;
+	u16 max_d = MBIM_MAX_DGRAMS;
+
+	if (req->status != 0 || req->actual < 4)
+		return;
+	sz = get_unaligned_le32(req->buf);
+	if (sz < MBIM_NTB_MIN_SIZE)
+		sz = MBIM_NTB_MIN_SIZE;
+	if (sz > mbim->max_ntb_size)
+		sz = mbim->max_ntb_size;
+	if (req->actual >= 8) {
+		u16 d = get_unaligned_le16((u8 *)req->buf + 4);
+		if (d > 0 && d < MBIM_MAX_DGRAMS)
+			max_d = d;
+	}
+	mbim->ntb_input_size = sz;
+	mbim->ntb_in_max_dgrams = max_d;
+	pr_info("f_mbim: SET_NTB_INPUT_SIZE -> %u bytes (max_dgrams=%u)\n", sz, max_d);
+}
+
+static void mbim_ep0_set_dgram_size_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	u16 mtu;
+
+	if (req->status != 0 || req->actual < 2)
+		return;
+	mtu = get_unaligned_le16(req->buf);
+	if (mtu < 576)
+		mtu = 576;
+	if (mtu > MBIM_DEFAULT_MTU)
+		mtu = MBIM_DEFAULT_MTU;
+	mbim->max_dgram_size = mtu;
+	pr_info("f_mbim: SET_MAX_DATAGRAM_SIZE -> %u\n", mtu);
+}
+
 static void mbim_ep0_rsp_complete(struct usb_ep *ep, struct usb_request *req)
 {
 	struct f_mbim *mbim = req->context;
@@ -655,11 +706,12 @@ static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req);
 static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 {
 	struct net_device *net = mbim->net;
-	u32 sig, block_len, ndp_off;
+	u32 sig, block_len, ndp_off, loop_guard = 0;
 
 	if (len < sizeof(struct usb_cdc_ncm_nth16))
 		return;
 	sig = get_unaligned_le32(buf);
+	atomic64_inc(&mbim->stat_rx_ntbs);
 
 	if (sig == USB_CDC_NCM_NTH16_SIGN) {
 		const struct usb_cdc_ncm_nth16 *nth = (const void *)buf;
@@ -671,7 +723,8 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 		if (block_len > len || block_len == 0)
 			block_len = len;
 
-		while (ndp_off && ndp_off + sizeof(*ndp) <= block_len) {
+		while (ndp_off && ndp_off + sizeof(*ndp) <= block_len &&
+		       ++loop_guard <= MBIM_MAX_NDP_CHAIN) {
 			ndp = (const void *)(buf + ndp_off);
 			if ((le32_to_cpu(ndp->dwSignature) & 0x00ffffff) !=
 			    USB_CDC_MBIM_NDP16_IPS_SIGN)
@@ -711,6 +764,7 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 				skb_reset_mac_header(skb);
 				net->stats.rx_packets++;
 				net->stats.rx_bytes += dlen;
+				atomic64_inc(&mbim->stat_rx_dgrams);
 				netif_rx(skb);
 			}
 			ndp_off = le16_to_cpu(ndp->wNextNdpIndex);
@@ -725,7 +779,8 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 		if (block_len > len || block_len == 0)
 			block_len = len;
 
-		while (ndp_off && ndp_off + sizeof(*ndp) <= block_len) {
+		while (ndp_off && ndp_off + sizeof(*ndp) <= block_len &&
+		       ++loop_guard <= MBIM_MAX_NDP_CHAIN) {
 			ndp = (const void *)(buf + ndp_off);
 			if ((le32_to_cpu(ndp->dwSignature) & 0x00ffffff) !=
 			    USB_CDC_MBIM_NDP32_IPS_SIGN)
@@ -765,6 +820,7 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 				skb_reset_mac_header(skb);
 				net->stats.rx_packets++;
 				net->stats.rx_bytes += dlen;
+				atomic64_inc(&mbim->stat_rx_dgrams);
 				netif_rx(skb);
 			}
 			ndp_off = le32_to_cpu(ndp->dwNextNdpIndex);
@@ -873,6 +929,8 @@ static struct usb_request *mbim_tx_detach_locked(struct f_mbim *mbim, u32 *out_l
 	mbim->tx_cur_count = 0;
 	mbim->tx_cur_data_end = 0;
 	mbim->tx_in_flight++;
+	atomic64_inc(&mbim->stat_tx_ntbs);
+	atomic64_add(cnt, &mbim->stat_tx_dgrams);
 	*out_len = total;
 	return req;
 }
@@ -933,7 +991,7 @@ static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req)
 	u32 flush_len = 0;
 	unsigned long flags;
 
-	if (req->status != 0)
+	if (req->status != 0 && req->status != -ESHUTDOWN && req->status != -ECONNRESET)
 		mbim->net->stats.tx_errors++;
 
 	spin_lock_irqsave(&mbim->io_lock, flags);
@@ -961,6 +1019,7 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 	struct usb_request *flush_req = NULL;
 	u32 flush_len = 0;
 	u32 data_start, put_off, max_ntb, agg_us;
+	u16 max_dgrams;
 	unsigned long flags;
 
 	if (!mbim || !mbim->data_active || mbim->closing || !mbim->in_ep || !mbim->in_ep->enabled) {
@@ -969,7 +1028,8 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 		return NETDEV_TX_OK;
 	}
 	data_start = mbim_tx_data_start(mbim->is_ntb32);
-	max_ntb = min_t(u32, mbim->ntb_input_size, MBIM_NTB_IN_SIZE);
+	max_ntb = min_t(u32, mbim->ntb_input_size, mbim->max_ntb_size);
+	max_dgrams = mbim->ntb_in_max_dgrams ? min_t(u16, mbim->ntb_in_max_dgrams, MBIM_MAX_DGRAMS) : MBIM_MAX_DGRAMS;
 	if (skb->len == 0 || skb->len > max_ntb - data_start - 4) {
 		net->stats.tx_dropped++;
 		dev_kfree_skb_any(skb);
@@ -980,7 +1040,7 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 	/* Flush current NTB if this datagram won't fit or reached max datagrams */
 	if (mbim->tx_cur) {
 		put_off = ALIGN(mbim->tx_cur_data_end, 4);
-		if (mbim->tx_cur_count >= MBIM_MAX_DGRAMS || put_off + skb->len > max_ntb) {
+		if (mbim->tx_cur_count >= max_dgrams || put_off + skb->len > max_ntb) {
 			flush_req = mbim_tx_detach_locked(mbim, &flush_len);
 			hrtimer_try_to_cancel(&mbim->tx_timer);
 		}
@@ -1013,7 +1073,7 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 	if (!flush_req) {
 		/* Zero-latency fast path: flush immediately when idle or agg disabled */
 		if (mbim->tx_in_flight == 0 || agg_us == 0 ||
-		    mbim->tx_cur_count >= MBIM_MAX_DGRAMS ||
+		    mbim->tx_cur_count >= max_dgrams ||
 		    ALIGN(mbim->tx_cur_data_end, 4) + MBIM_DEFAULT_MTU > max_ntb) {
 			hrtimer_try_to_cancel(&mbim->tx_timer);
 			flush_req = mbim_tx_detach_locked(mbim, &flush_len);
@@ -1062,6 +1122,8 @@ static void mbim_net_setup(struct net_device *net)
 	net->hard_header_len	= 0;
 	net->addr_len		= 0;
 	net->mtu		= MBIM_DEFAULT_MTU;
+	net->min_mtu		= 576;
+	net->max_mtu		= MBIM_DEFAULT_MTU;
 	net->tx_queue_len	= 2500;
 }
 
@@ -1108,10 +1170,10 @@ static int mbim_alloc_io_reqs(struct f_mbim *mbim)
 	for (i = 0; i < MBIM_QDEPTH; i++) {
 		struct usb_request *req;
 
-		req = usb_ep_alloc_request(mbim->in_ep, GFP_ATOMIC);
+		req = usb_ep_alloc_request(mbim->in_ep, GFP_KERNEL);
 		if (!req)
 			goto err;
-		req->buf = kmalloc(MBIM_NTB_IN_SIZE, GFP_ATOMIC);
+		req->buf = kmalloc(MBIM_NTB_IN_SIZE, GFP_KERNEL);
 		if (!req->buf) {
 			usb_ep_free_request(mbim->in_ep, req);
 			goto err;
@@ -1120,10 +1182,10 @@ static int mbim_alloc_io_reqs(struct f_mbim *mbim)
 		req->context = mbim;
 		list_add_tail(&req->list, &mbim->tx_reqs);
 
-		req = usb_ep_alloc_request(mbim->out_ep, GFP_ATOMIC);
+		req = usb_ep_alloc_request(mbim->out_ep, GFP_KERNEL);
 		if (!req)
 			goto err;
-		req->buf = kmalloc(MBIM_NTB_OUT_SIZE, GFP_ATOMIC);
+		req->buf = kmalloc(MBIM_NTB_OUT_SIZE, GFP_KERNEL);
 		if (!req->buf) {
 			usb_ep_free_request(mbim->out_ep, req);
 			goto err;
@@ -1235,7 +1297,14 @@ static int mbim_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl
 
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| MBIM_USB_REQ_RESET_FUNCTION:
+		hrtimer_try_to_cancel(&mbim->tx_timer);
 		mbim_clear_ctrl_queues(mbim);
+		spin_lock_irqsave(&mbim->ctrl_lock, flags);
+		mbim->notify_busy = false;
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+		mbim->tx_seq = 0;
+		wake_up_interruptible_all(&mbim->ctrl_wq);
+		pr_info("f_mbim: RESET_FUNCTION\n");
 		value = 0;
 		break;
 
@@ -1259,20 +1328,30 @@ static int mbim_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl
 			mbim->is_ntb32 = true;
 		else
 			return -EINVAL;
+		pr_info("f_mbim: SET_NTB_FORMAT -> %s\n", mbim->is_ntb32 ? "NTB32" : "NTB16");
 		value = 0;
 		break;
 
 	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_GET_NTB_INPUT_SIZE:
-		value = min_t(u16, w_length, 4);
-		put_unaligned_le32(mbim->ntb_input_size, req->buf);
+		if (w_length >= 8) {
+			value = 8;
+			put_unaligned_le32(mbim->ntb_input_size, req->buf);
+			put_unaligned_le16(mbim->ntb_in_max_dgrams, (u8 *)req->buf + 4);
+			put_unaligned_le16(0, (u8 *)req->buf + 6);
+		} else {
+			value = min_t(u16, w_length, 4);
+			put_unaligned_le32(mbim->ntb_input_size, req->buf);
+		}
 		break;
 
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_SET_NTB_INPUT_SIZE:
-		/* Handle in data stage safely */
-		value = min_t(u16, w_length, 4);
-		mbim->ntb_input_size = MBIM_NTB_IN_SIZE;
+		if (w_length < 4 || w_length > 8)
+			return -EINVAL;
+		req->context = mbim;
+		req->complete = mbim_ep0_set_ntb_size_complete;
+		value = w_length;
 		break;
 
 	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
@@ -1283,8 +1362,11 @@ static int mbim_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl
 
 	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 		| USB_CDC_SET_MAX_DATAGRAM_SIZE:
+		if (w_length < 2)
+			return -EINVAL;
+		req->context = mbim;
+		req->complete = mbim_ep0_set_dgram_size_complete;
 		value = min_t(u16, w_length, 2);
-		mbim->max_dgram_size = MBIM_DEFAULT_MTU;
 		break;
 
 	default:
@@ -1473,8 +1555,11 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 	mbim_ss_notify_desc.bEndpointAddress = mbim_fs_notify_desc.bEndpointAddress;
 
 	mbim_ext_desc.bcdMBIMExtendedVersion = cpu_to_le16(
-		opts->ext_version ? opts->ext_version : 0x0100);
+		opts->ext_version ? opts->ext_version : MBIM_DEFAULT_EXT_VER);
 	mbim->agg_us = opts->agg_us;
+	mbim->max_ntb_size = opts->max_ntb_size ? opts->max_ntb_size : MBIM_NTB_IN_SIZE;
+	mbim->ntb_input_size = mbim->max_ntb_size;
+	mbim->ntb_in_max_dgrams = MBIM_MAX_DGRAMS;
 	status = usb_assign_descriptors(f, mbim_fs_function, mbim_hs_function,
 					mbim_ss_function, NULL);
 	if (status)
@@ -1482,6 +1567,7 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 
 	status = mbim_alloc_io_reqs(mbim);
 	if (status) {
+		pr_err("f_mbim: mbim_alloc_io_reqs failed: %d\n", status);
 		usb_free_all_descriptors(f);
 		return status;
 	}
@@ -1493,15 +1579,25 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 		mbim->closing = false;
 		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
 	}
-	g_mbim = mbim;
 	mbim->misc.minor = MISC_DYNAMIC_MINOR;
 	mbim->misc.name = "mbim_ctrl";
 	mbim->misc.fops = &mbim_ctrl_fops;
 	mbim->misc.mode = 0660;
-	if (misc_register(&mbim->misc) == 0)
-		mbim->misc_registered = true;
+	status = misc_register(&mbim->misc);
+	if (status) {
+		pr_err("f_mbim: misc_register(mbim_ctrl) failed: %d\n", status);
+		mutex_unlock(&mbim_dev_mutex);
+		mbim_free_io_reqs(mbim);
+		usb_free_all_descriptors(f);
+		return status;
+	}
+	mbim->misc_registered = true;
+	g_mbim = mbim;
 	mutex_unlock(&mbim_dev_mutex);
 
+	pr_info("f_mbim: bound (ext=0x%04x, ntb=%u, dgrams=%u, qdepth=%u, agg_us=%u)\n",
+		opts->ext_version, mbim->max_ntb_size, MBIM_MAX_DGRAMS,
+		MBIM_QDEPTH, mbim->agg_us);
 	return 0;
 }
 
@@ -1639,10 +1735,86 @@ static ssize_t f_mbim_opts_agg_us_store(struct config_item *item,
 
 CONFIGFS_ATTR(f_mbim_opts_, agg_us);
 
+static ssize_t f_mbim_opts_max_ntb_size_show(struct config_item *item, char *page)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	ret = sprintf(page, "%u\n", opts->max_ntb_size);
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+static ssize_t f_mbim_opts_max_ntb_size_store(struct config_item *item,
+					      const char *page, size_t len)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(page, 0, &val);
+	if (ret)
+		return ret;
+	if (val < MBIM_NTB_MIN_SIZE || val > MBIM_NTB_IN_SIZE)
+		return -EINVAL;
+	mutex_lock(&opts->lock);
+	opts->max_ntb_size = val;
+	mutex_unlock(&opts->lock);
+	mutex_lock(&mbim_dev_mutex);
+	if (g_mbim && !g_mbim->closing) {
+		g_mbim->max_ntb_size = val;
+		if (g_mbim->ntb_input_size > val)
+			g_mbim->ntb_input_size = val;
+	}
+	mutex_unlock(&mbim_dev_mutex);
+	return len;
+}
+
+CONFIGFS_ATTR(f_mbim_opts_, max_ntb_size);
+
+static ssize_t f_mbim_opts_stats_show(struct config_item *item, char *page)
+{
+	int ret;
+
+	mutex_lock(&mbim_dev_mutex);
+	if (!g_mbim || g_mbim->closing) {
+		mutex_unlock(&mbim_dev_mutex);
+		return sprintf(page, "bound=0\n");
+	}
+	ret = sprintf(page,
+		      "bound=1\ndata_active=%d\nctrl_open=%d\nis_ntb32=%d\n"
+		      "ntb_in_size=%u\nmax_ntb_size=%u\nmax_dgrams=%u\n"
+		      "max_dgram_size=%u\nagg_us=%u\ntx_in_flight=%d\n"
+		      "tx_ntbs=%lld\ntx_dgrams=%lld\nrx_ntbs=%lld\nrx_dgrams=%lld\n"
+		      "cmd_qlen=%d\nrsp_qlen=%d\n",
+		      g_mbim->data_active ? 1 : 0,
+		      g_mbim->ctrl_open ? 1 : 0,
+		      g_mbim->is_ntb32 ? 1 : 0,
+		      g_mbim->ntb_input_size,
+		      g_mbim->max_ntb_size,
+		      g_mbim->ntb_in_max_dgrams,
+		      g_mbim->max_dgram_size,
+		      g_mbim->agg_us,
+		      g_mbim->tx_in_flight,
+		      (long long)atomic64_read(&g_mbim->stat_tx_ntbs),
+		      (long long)atomic64_read(&g_mbim->stat_tx_dgrams),
+		      (long long)atomic64_read(&g_mbim->stat_rx_ntbs),
+		      (long long)atomic64_read(&g_mbim->stat_rx_dgrams),
+		      g_mbim->cmd_qlen,
+		      g_mbim->rsp_qlen);
+	mutex_unlock(&mbim_dev_mutex);
+	return ret;
+}
+
+CONFIGFS_ATTR_RO(f_mbim_opts_, stats);
+
 static struct configfs_attribute *mbim_attrs[] = {
 	&f_mbim_opts_attr_ifname,
 	&f_mbim_opts_attr_ext_version,
 	&f_mbim_opts_attr_agg_us,
+	&f_mbim_opts_attr_max_ntb_size,
+	&f_mbim_opts_attr_stats,
 	NULL,
 };
 
@@ -1671,8 +1843,9 @@ static struct usb_function_instance *mbim_alloc_inst(void)
 	if (!opts)
 		return ERR_PTR(-ENOMEM);
 	mutex_init(&opts->lock);
-	opts->ext_version = 0x0100;
+	opts->ext_version = MBIM_DEFAULT_EXT_VER;
 	opts->agg_us = MBIM_DEFAULT_AGG_US;
+	opts->max_ntb_size = MBIM_NTB_IN_SIZE;
 	opts->func_inst.free_func_inst = mbim_free_inst;
 	opts->net = alloc_netdev(sizeof(struct f_mbim *), "mbim%d",
 				 NET_NAME_UNKNOWN, mbim_net_setup);
@@ -1714,7 +1887,9 @@ static struct usb_function *mbim_alloc(struct usb_function_instance *fi)
 	INIT_LIST_HEAD(&mbim->rsp_queue);
 	hrtimer_init(&mbim->tx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	mbim->tx_timer.function = mbim_tx_timer_fn;
-	mbim->ntb_input_size = MBIM_NTB_IN_SIZE;
+	mbim->ntb_input_size = opts->max_ntb_size;
+	mbim->max_ntb_size = opts->max_ntb_size;
+	mbim->ntb_in_max_dgrams = MBIM_MAX_DGRAMS;
 	mbim->max_dgram_size = MBIM_DEFAULT_MTU;
 	mbim->agg_us = opts->agg_us;
 
