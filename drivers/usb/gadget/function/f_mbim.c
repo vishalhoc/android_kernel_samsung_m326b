@@ -1,0 +1,1430 @@
+/*
+ * f_mbim.c -- USB CDC Mobile Broadband Interface Model (MBIM 1.0) gadget driver
+ *
+ * Self-contained Linux 4.14 configfs gadget function for Windows 11 cxwmbclass.sys
+ * and Linux cdc_mbim hosts.
+ *
+ * Control plane: /dev/mbim_ctrl (misc char device)
+ *   - Host SEND_ENCAPSULATED_COMMAND (0x00) -> read()/poll() on /dev/mbim_ctrl
+ *   - write() on /dev/mbim_ctrl -> RESPONSE_AVAILABLE notify -> GET_ENCAPSULATED_RESPONSE (0x01)
+ *
+ * Data plane: mbim0 (ARPHRD_NONE raw-IP net_device)
+ *   - Wraps raw IPv4/IPv6 packets inside NTB16 (IPS0) or NTB32 (ips0)
+ *   - NTB size capped at 16384 bytes (fits MTK mtu3 GPD_BUF_SIZE=65532 safely)
+ *
+ * Licensed under GPLv2.
+ */
+
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/device.h>
+#include <linux/err.h>
+#include <linux/fs.h>
+#include <linux/miscdevice.h>
+#include <linux/poll.h>
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+#include <linux/uaccess.h>
+#include <linux/netdevice.h>
+#include <linux/if_arp.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <linux/skbuff.h>
+#include <linux/list.h>
+#include <linux/usb/cdc.h>
+#include <linux/usb/composite.h>
+#include <linux/usb/gadget.h>
+#include <asm/unaligned.h>
+
+#define MBIM_MAX_CTRL_MSG	4096
+#define MBIM_CTRL_QUEUE_LIMIT	16
+#define MBIM_NTB_IN_SIZE	16384
+#define MBIM_NTB_OUT_SIZE	16384
+#define MBIM_NTB_MIN_SIZE	2048
+#define MBIM_DEFAULT_MTU	1500
+#define MBIM_MAX_DGRAMS		16
+#define MBIM_QDEPTH		16
+
+#define MBIM_USB_REQ_RESET_FUNCTION	0x05
+
+struct mbim_ctrl_msg {
+	struct list_head	list;
+	u16			len;
+	u8			data[];
+};
+
+struct f_mbim_opts {
+	struct usb_function_instance	func_inst;
+	struct net_device		*net;
+	bool				bound;
+	struct mutex			lock;
+	int				refcnt;
+};
+
+struct f_mbim {
+	struct usb_function	func;
+	struct net_device	*net;
+	u8			ctrl_id;
+	u8			data_id;
+	bool			data_active;
+	bool			is_ntb32;
+	u32			ntb_input_size;
+	u16			max_dgram_size;
+	u16			tx_seq;
+
+	struct usb_ep		*notify_ep;
+	struct usb_request	*notify_req;
+	bool			notify_busy;
+	atomic_t		notify_pending;
+
+	struct usb_ep		*in_ep;
+	struct usb_ep		*out_ep;
+	struct list_head	tx_reqs;
+	struct list_head	rx_reqs;
+	spinlock_t		io_lock;
+
+	/* /dev/mbim_ctrl control message queues */
+	struct miscdevice	misc;
+	bool			misc_registered;
+	spinlock_t		ctrl_lock;
+	wait_queue_head_t	ctrl_wq;
+	struct list_head	cmd_queue;
+	struct list_head	rsp_queue;
+	int			cmd_qlen;
+	int			rsp_qlen;
+	bool			ctrl_open;
+	struct mbim_ctrl_msg	*pending_rsp;
+};
+
+static inline struct f_mbim *func_to_mbim(struct usb_function *f)
+{
+	return container_of(f, struct f_mbim, func);
+}
+
+/* Global pointer for single active instance /dev/mbim_ctrl */
+static DEFINE_MUTEX(mbim_dev_mutex);
+static struct f_mbim *g_mbim;
+
+/*-------------------------------------------------------------------------*/
+/* USB Descriptors (MBIM 1.0 + Extended Functional Descriptor) */
+
+static struct usb_interface_assoc_descriptor mbim_iad_desc = {
+	.bLength		= sizeof(mbim_iad_desc),
+	.bDescriptorType	= USB_DT_INTERFACE_ASSOCIATION,
+	.bFirstInterface	= 0, /* filled in bind() */
+	.bInterfaceCount	= 2,
+	.bFunctionClass		= USB_CLASS_COMM,
+	.bFunctionSubClass	= USB_CDC_SUBCLASS_MBIM,
+	.bFunctionProtocol	= USB_CDC_PROTO_NONE,
+};
+
+static struct usb_interface_descriptor mbim_ctrl_intf = {
+	.bLength		= sizeof(mbim_ctrl_intf),
+	.bDescriptorType	= USB_DT_INTERFACE,
+	.bAlternateSetting	= 0,
+	.bNumEndpoints		= 1,
+	.bInterfaceClass	= USB_CLASS_COMM,
+	.bInterfaceSubClass	= USB_CDC_SUBCLASS_MBIM,
+	.bInterfaceProtocol	= USB_CDC_PROTO_NONE,
+};
+
+static struct usb_cdc_header_desc mbim_header_desc = {
+	.bLength		= sizeof(mbim_header_desc),
+	.bDescriptorType	= USB_DT_CS_INTERFACE,
+	.bDescriptorSubType	= USB_CDC_HEADER_TYPE,
+	.bcdCDC			= cpu_to_le16(0x0110),
+};
+
+static struct usb_cdc_union_desc mbim_union_desc = {
+	.bLength		= sizeof(mbim_union_desc),
+	.bDescriptorType	= USB_DT_CS_INTERFACE,
+	.bDescriptorSubType	= USB_CDC_UNION_TYPE,
+};
+
+static struct usb_cdc_mbim_desc mbim_func_desc = {
+	.bLength		= sizeof(mbim_func_desc),
+	.bDescriptorType	= USB_DT_CS_INTERFACE,
+	.bDescriptorSubType	= USB_CDC_MBIM_TYPE,
+	.bcdMBIMVersion		= cpu_to_le16(0x0100),
+	.wMaxControlMessage	= cpu_to_le16(MBIM_MAX_CTRL_MSG),
+	.bNumberFilters		= 16,
+	.bMaxFilterSize		= 128,
+	.wMaxSegmentSize	= cpu_to_le16(MBIM_DEFAULT_MTU),
+	.bmNetworkCapabilities	= 0x20, /* 8-byte packets / standard IP */
+};
+
+static struct usb_cdc_mbim_extended_desc mbim_ext_desc = {
+	.bLength			= sizeof(mbim_ext_desc),
+	.bDescriptorType		= USB_DT_CS_INTERFACE,
+	.bDescriptorSubType		= USB_CDC_MBIM_EXTENDED_TYPE,
+	.bcdMBIMExtendedVersion		= cpu_to_le16(0x0100),
+	.bMaxOutstandingCommandMessages	= 16,
+	.wMTU				= cpu_to_le16(MBIM_DEFAULT_MTU),
+};
+
+static struct usb_interface_descriptor mbim_data_nop_intf = {
+	.bLength		= sizeof(mbim_data_nop_intf),
+	.bDescriptorType	= USB_DT_INTERFACE,
+	.bAlternateSetting	= 0,
+	.bNumEndpoints		= 0,
+	.bInterfaceClass	= USB_CLASS_CDC_DATA,
+	.bInterfaceSubClass	= 0,
+	.bInterfaceProtocol	= USB_CDC_MBIM_PROTO_NTB,
+};
+
+static struct usb_interface_descriptor mbim_data_intf = {
+	.bLength		= sizeof(mbim_data_intf),
+	.bDescriptorType	= USB_DT_INTERFACE,
+	.bAlternateSetting	= 1,
+	.bNumEndpoints		= 2,
+	.bInterfaceClass	= USB_CLASS_CDC_DATA,
+	.bInterfaceSubClass	= 0,
+	.bInterfaceProtocol	= USB_CDC_MBIM_PROTO_NTB,
+};
+
+/* Full-speed endpoints */
+static struct usb_endpoint_descriptor mbim_fs_notify_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_INT,
+	.wMaxPacketSize		= cpu_to_le16(16),
+	.bInterval		= 9,
+};
+
+static struct usb_endpoint_descriptor mbim_fs_in_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+};
+
+static struct usb_endpoint_descriptor mbim_fs_out_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_OUT,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+};
+
+static struct usb_descriptor_header *mbim_fs_function[] = {
+	(struct usb_descriptor_header *) &mbim_iad_desc,
+	(struct usb_descriptor_header *) &mbim_ctrl_intf,
+	(struct usb_descriptor_header *) &mbim_header_desc,
+	(struct usb_descriptor_header *) &mbim_union_desc,
+	(struct usb_descriptor_header *) &mbim_func_desc,
+	(struct usb_descriptor_header *) &mbim_ext_desc,
+	(struct usb_descriptor_header *) &mbim_fs_notify_desc,
+	(struct usb_descriptor_header *) &mbim_data_nop_intf,
+	(struct usb_descriptor_header *) &mbim_data_intf,
+	(struct usb_descriptor_header *) &mbim_fs_in_desc,
+	(struct usb_descriptor_header *) &mbim_fs_out_desc,
+	NULL,
+};
+
+/* High-speed endpoints */
+static struct usb_endpoint_descriptor mbim_hs_notify_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_INT,
+	.wMaxPacketSize		= cpu_to_le16(16),
+	.bInterval		= 9,
+};
+
+static struct usb_endpoint_descriptor mbim_hs_in_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize		= cpu_to_le16(512),
+};
+
+static struct usb_endpoint_descriptor mbim_hs_out_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_OUT,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize		= cpu_to_le16(512),
+};
+
+static struct usb_descriptor_header *mbim_hs_function[] = {
+	(struct usb_descriptor_header *) &mbim_iad_desc,
+	(struct usb_descriptor_header *) &mbim_ctrl_intf,
+	(struct usb_descriptor_header *) &mbim_header_desc,
+	(struct usb_descriptor_header *) &mbim_union_desc,
+	(struct usb_descriptor_header *) &mbim_func_desc,
+	(struct usb_descriptor_header *) &mbim_ext_desc,
+	(struct usb_descriptor_header *) &mbim_hs_notify_desc,
+	(struct usb_descriptor_header *) &mbim_data_nop_intf,
+	(struct usb_descriptor_header *) &mbim_data_intf,
+	(struct usb_descriptor_header *) &mbim_hs_in_desc,
+	(struct usb_descriptor_header *) &mbim_hs_out_desc,
+	NULL,
+};
+
+/* Super-speed endpoints */
+static struct usb_endpoint_descriptor mbim_ss_notify_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_INT,
+	.wMaxPacketSize		= cpu_to_le16(16),
+	.bInterval		= 9,
+};
+
+static struct usb_ss_ep_comp_descriptor mbim_ss_notify_comp = {
+	.bLength		= sizeof(mbim_ss_notify_comp),
+	.bDescriptorType	= USB_DT_SS_ENDPOINT_COMP,
+	.wBytesPerInterval	= cpu_to_le16(16),
+};
+
+static struct usb_endpoint_descriptor mbim_ss_in_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_IN,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize		= cpu_to_le16(1024),
+};
+
+static struct usb_ss_ep_comp_descriptor mbim_ss_bulk_comp = {
+	.bLength		= sizeof(mbim_ss_bulk_comp),
+	.bDescriptorType	= USB_DT_SS_ENDPOINT_COMP,
+	.bMaxBurst		= 4,
+};
+
+static struct usb_endpoint_descriptor mbim_ss_out_desc = {
+	.bLength		= USB_DT_ENDPOINT_SIZE,
+	.bDescriptorType	= USB_DT_ENDPOINT,
+	.bEndpointAddress	= USB_DIR_OUT,
+	.bmAttributes		= USB_ENDPOINT_XFER_BULK,
+	.wMaxPacketSize		= cpu_to_le16(1024),
+};
+
+static struct usb_descriptor_header *mbim_ss_function[] = {
+	(struct usb_descriptor_header *) &mbim_iad_desc,
+	(struct usb_descriptor_header *) &mbim_ctrl_intf,
+	(struct usb_descriptor_header *) &mbim_header_desc,
+	(struct usb_descriptor_header *) &mbim_union_desc,
+	(struct usb_descriptor_header *) &mbim_func_desc,
+	(struct usb_descriptor_header *) &mbim_ext_desc,
+	(struct usb_descriptor_header *) &mbim_ss_notify_desc,
+	(struct usb_descriptor_header *) &mbim_ss_notify_comp,
+	(struct usb_descriptor_header *) &mbim_data_nop_intf,
+	(struct usb_descriptor_header *) &mbim_data_intf,
+	(struct usb_descriptor_header *) &mbim_ss_in_desc,
+	(struct usb_descriptor_header *) &mbim_ss_bulk_comp,
+	(struct usb_descriptor_header *) &mbim_ss_out_desc,
+	(struct usb_descriptor_header *) &mbim_ss_bulk_comp,
+	NULL,
+};
+
+static struct usb_string mbim_string_defs[] = {
+	[0].s = "MBIM Control",
+	[1].s = "MBIM Data",
+	[2].s = "MBIM Mobile Broadband",
+	{ }
+};
+
+static struct usb_gadget_strings mbim_string_table = {
+	.language = 0x0409,
+	.strings  = mbim_string_defs,
+};
+
+static struct usb_gadget_strings *mbim_strings[] = {
+	&mbim_string_table,
+	NULL,
+};
+
+/*-------------------------------------------------------------------------*/
+/* Control-plane notification & queues */
+
+static void mbim_clear_ctrl_queues(struct f_mbim *mbim)
+{
+	struct mbim_ctrl_msg *m, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	list_for_each_entry_safe(m, tmp, &mbim->cmd_queue, list) {
+		list_del(&m->list);
+		kfree(m);
+	}
+	list_for_each_entry_safe(m, tmp, &mbim->rsp_queue, list) {
+		list_del(&m->list);
+		kfree(m);
+	}
+	kfree(mbim->pending_rsp);
+	mbim->pending_rsp = NULL;
+	mbim->cmd_qlen = 0;
+	mbim->rsp_qlen = 0;
+	atomic_set(&mbim->notify_pending, 0);
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+}
+
+static void mbim_do_notify(struct f_mbim *mbim)
+{
+	struct usb_request *req = mbim->notify_req;
+	struct usb_cdc_notification *event;
+	unsigned long flags;
+	int status;
+
+	if (!req || !mbim->notify_ep || !mbim->notify_ep->enabled)
+		return;
+
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	if (mbim->notify_busy || atomic_read(&mbim->notify_pending) <= 0) {
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+		return;
+	}
+	mbim->notify_busy = true;
+	atomic_dec(&mbim->notify_pending);
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+
+	event = req->buf;
+	event->bmRequestType = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
+	event->bNotificationType = USB_CDC_NOTIFY_RESPONSE_AVAILABLE;
+	event->wValue = cpu_to_le16(0);
+	event->wIndex = cpu_to_le16(mbim->ctrl_id);
+	event->wLength = cpu_to_le16(0);
+	req->length = sizeof(*event);
+
+	status = usb_ep_queue(mbim->notify_ep, req, GFP_ATOMIC);
+	if (status < 0) {
+		spin_lock_irqsave(&mbim->ctrl_lock, flags);
+		mbim->notify_busy = false;
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+	}
+}
+
+static void mbim_notify_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	mbim->notify_busy = false;
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+
+	if (req->status == 0 && atomic_read(&mbim->notify_pending) > 0)
+		mbim_do_notify(mbim);
+}
+
+static void mbim_ep0_cmd_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	struct mbim_ctrl_msg *msg;
+	unsigned long flags;
+
+	if (req->status != 0 || req->actual == 0 || req->actual > MBIM_MAX_CTRL_MSG)
+		return;
+
+	msg = kmalloc(sizeof(*msg) + req->actual, GFP_ATOMIC);
+	if (!msg)
+		return;
+	msg->len = req->actual;
+	memcpy(msg->data, req->buf, req->actual);
+
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	if (mbim->cmd_qlen >= MBIM_CTRL_QUEUE_LIMIT) {
+		struct mbim_ctrl_msg *old = list_first_entry(&mbim->cmd_queue,
+							     struct mbim_ctrl_msg, list);
+		list_del(&old->list);
+		kfree(old);
+		mbim->cmd_qlen--;
+	}
+	list_add_tail(&msg->list, &mbim->cmd_queue);
+	mbim->cmd_qlen++;
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+	wake_up_interruptible(&mbim->ctrl_wq);
+}
+
+static void mbim_ep0_rsp_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	kfree(mbim->pending_rsp);
+	mbim->pending_rsp = NULL;
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+}
+
+/*-------------------------------------------------------------------------*/
+/* /dev/mbim_ctrl file operations */
+
+static int mbim_ctrl_open(struct inode *inode, struct file *file)
+{
+	int ret = 0;
+
+	mutex_lock(&mbim_dev_mutex);
+	if (!g_mbim) {
+		ret = -ENODEV;
+	} else if (g_mbim->ctrl_open) {
+		ret = -EBUSY;
+	} else {
+		g_mbim->ctrl_open = true;
+		file->private_data = g_mbim;
+	}
+	mutex_unlock(&mbim_dev_mutex);
+	return ret;
+}
+
+static int mbim_ctrl_release(struct inode *inode, struct file *file)
+{
+	struct f_mbim *mbim = file->private_data;
+
+	mutex_lock(&mbim_dev_mutex);
+	if (mbim) {
+		mbim->ctrl_open = false;
+		mbim_clear_ctrl_queues(mbim);
+	}
+	mutex_unlock(&mbim_dev_mutex);
+	return 0;
+}
+
+static ssize_t mbim_ctrl_read(struct file *file, char __user *buf,
+			      size_t count, loff_t *ppos)
+{
+	struct f_mbim *mbim = file->private_data;
+	struct mbim_ctrl_msg *msg;
+	unsigned long flags;
+	ssize_t ret;
+
+	if (!mbim)
+		return -ENODEV;
+
+	for (;;) {
+		spin_lock_irqsave(&mbim->ctrl_lock, flags);
+		if (!list_empty(&mbim->cmd_queue)) {
+			msg = list_first_entry(&mbim->cmd_queue,
+					       struct mbim_ctrl_msg, list);
+			list_del(&msg->list);
+			mbim->cmd_qlen--;
+			spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+			break;
+		}
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+
+		if (file->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		ret = wait_event_interruptible(mbim->ctrl_wq,
+					       !list_empty(&mbim->cmd_queue));
+		if (ret)
+			return ret;
+	}
+
+	if (count < msg->len) {
+		kfree(msg);
+		return -EMSGSIZE;
+	}
+	if (copy_to_user(buf, msg->data, msg->len)) {
+		kfree(msg);
+		return -EFAULT;
+	}
+	ret = msg->len;
+	kfree(msg);
+	return ret;
+}
+
+static ssize_t mbim_ctrl_write(struct file *file, const char __user *buf,
+			       size_t count, loff_t *ppos)
+{
+	struct f_mbim *mbim = file->private_data;
+	struct mbim_ctrl_msg *msg;
+	unsigned long flags;
+
+	if (!mbim)
+		return -ENODEV;
+	if (count == 0 || count > MBIM_MAX_CTRL_MSG)
+		return -EINVAL;
+
+	msg = kmalloc(sizeof(*msg) + count, GFP_KERNEL);
+	if (!msg)
+		return -ENOMEM;
+	msg->len = count;
+	if (copy_from_user(msg->data, buf, count)) {
+		kfree(msg);
+		return -EFAULT;
+	}
+
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	if (mbim->rsp_qlen >= MBIM_CTRL_QUEUE_LIMIT) {
+		struct mbim_ctrl_msg *old = list_first_entry(&mbim->rsp_queue,
+							     struct mbim_ctrl_msg, list);
+		list_del(&old->list);
+		kfree(old);
+		mbim->rsp_qlen--;
+	}
+	list_add_tail(&msg->list, &mbim->rsp_queue);
+	mbim->rsp_qlen++;
+	atomic_inc(&mbim->notify_pending);
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+
+	mbim_do_notify(mbim);
+	return count;
+}
+
+static unsigned int mbim_ctrl_poll(struct file *file, poll_table *wait)
+{
+	struct f_mbim *mbim = file->private_data;
+	unsigned int mask = POLLOUT | POLLWRNORM;
+	unsigned long flags;
+
+	if (!mbim)
+		return POLLERR;
+	poll_wait(file, &mbim->ctrl_wq, wait);
+	spin_lock_irqsave(&mbim->ctrl_lock, flags);
+	if (!list_empty(&mbim->cmd_queue))
+		mask |= POLLIN | POLLRDNORM;
+	spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+	return mask;
+}
+
+static const struct file_operations mbim_ctrl_fops = {
+	.owner		= THIS_MODULE,
+	.open		= mbim_ctrl_open,
+	.release	= mbim_ctrl_release,
+	.read		= mbim_ctrl_read,
+	.write		= mbim_ctrl_write,
+	.poll		= mbim_ctrl_poll,
+	.llseek		= noop_llseek,
+};
+
+/*-------------------------------------------------------------------------*/
+/* Data-plane NTB16 / NTB32 wrap & unwrap (raw IPv4/IPv6 IPS0/ips0) */
+
+static void mbim_rx_complete(struct usb_ep *ep, struct usb_request *req);
+static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req);
+
+static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
+{
+	struct net_device *net = mbim->net;
+	u32 sig, block_len, ndp_off;
+
+	if (len < sizeof(struct usb_cdc_ncm_nth16))
+		return;
+	sig = get_unaligned_le32(buf);
+
+	if (sig == USB_CDC_NCM_NTH16_SIGN) {
+		const struct usb_cdc_ncm_nth16 *nth = (const void *)buf;
+		const struct usb_cdc_ncm_ndp16 *ndp;
+		u16 ndp_len, dpe_cnt, i;
+
+		block_len = le16_to_cpu(nth->wBlockLength);
+		ndp_off = le16_to_cpu(nth->wNdpIndex);
+		if (block_len > len || block_len == 0)
+			block_len = len;
+
+		while (ndp_off && ndp_off + sizeof(*ndp) <= block_len) {
+			ndp = (const void *)(buf + ndp_off);
+			if ((le32_to_cpu(ndp->dwSignature) & 0x00ffffff) !=
+			    USB_CDC_MBIM_NDP16_IPS_SIGN)
+				break;
+			ndp_len = le16_to_cpu(ndp->wLength);
+			if (ndp_len < sizeof(*ndp) || ndp_off + ndp_len > block_len)
+				break;
+			dpe_cnt = (ndp_len - sizeof(*ndp)) / sizeof(struct usb_cdc_ncm_dpe16);
+			for (i = 0; i < dpe_cnt; i++) {
+				u16 idx = le16_to_cpu(ndp->dpe16[i].wDatagramIndex);
+				u16 dlen = le16_to_cpu(ndp->dpe16[i].wDatagramLength);
+				struct sk_buff *skb;
+				u8 ver;
+
+				if (!idx || !dlen)
+					break;
+				if ((u32)idx + dlen > block_len) {
+					net->stats.rx_errors++;
+					break;
+				}
+				skb = netdev_alloc_skb(net, dlen);
+				if (!skb) {
+					net->stats.rx_dropped++;
+					continue;
+				}
+				skb_put_data(skb, buf + idx, dlen);
+				ver = skb->data[0] >> 4;
+				if (ver == 4)
+					skb->protocol = htons(ETH_P_IP);
+				else if (ver == 6)
+					skb->protocol = htons(ETH_P_IPV6);
+				else {
+					dev_kfree_skb_any(skb);
+					net->stats.rx_errors++;
+					continue;
+				}
+				skb_reset_mac_header(skb);
+				net->stats.rx_packets++;
+				net->stats.rx_bytes += dlen;
+				netif_rx(skb);
+			}
+			ndp_off = le16_to_cpu(ndp->wNextNdpIndex);
+		}
+	} else if (sig == USB_CDC_NCM_NTH32_SIGN && len >= sizeof(struct usb_cdc_ncm_nth32)) {
+		const struct usb_cdc_ncm_nth32 *nth = (const void *)buf;
+		const struct usb_cdc_ncm_ndp32 *ndp;
+		u16 ndp_len, dpe_cnt, i;
+
+		block_len = le32_to_cpu(nth->dwBlockLength);
+		ndp_off = le32_to_cpu(nth->dwNdpIndex);
+		if (block_len > len || block_len == 0)
+			block_len = len;
+
+		while (ndp_off && ndp_off + sizeof(*ndp) <= block_len) {
+			ndp = (const void *)(buf + ndp_off);
+			if ((le32_to_cpu(ndp->dwSignature) & 0x00ffffff) !=
+			    USB_CDC_MBIM_NDP32_IPS_SIGN)
+				break;
+			ndp_len = le16_to_cpu(ndp->wLength);
+			if (ndp_len < sizeof(*ndp) || ndp_off + ndp_len > block_len)
+				break;
+			dpe_cnt = (ndp_len - sizeof(*ndp)) / sizeof(struct usb_cdc_ncm_dpe32);
+			for (i = 0; i < dpe_cnt; i++) {
+				u32 idx = le32_to_cpu(ndp->dpe32[i].dwDatagramIndex);
+				u32 dlen = le32_to_cpu(ndp->dpe32[i].dwDatagramLength);
+				struct sk_buff *skb;
+				u8 ver;
+
+				if (!idx || !dlen)
+					break;
+				if (idx > block_len || dlen > block_len - idx) {
+					net->stats.rx_errors++;
+					break;
+				}
+				skb = netdev_alloc_skb(net, dlen);
+				if (!skb) {
+					net->stats.rx_dropped++;
+					continue;
+				}
+				skb_put_data(skb, buf + idx, dlen);
+				ver = skb->data[0] >> 4;
+				if (ver == 4)
+					skb->protocol = htons(ETH_P_IP);
+				else if (ver == 6)
+					skb->protocol = htons(ETH_P_IPV6);
+				else {
+					dev_kfree_skb_any(skb);
+					net->stats.rx_errors++;
+					continue;
+				}
+				skb_reset_mac_header(skb);
+				net->stats.rx_packets++;
+				net->stats.rx_bytes += dlen;
+				netif_rx(skb);
+			}
+			ndp_off = le32_to_cpu(ndp->dwNextNdpIndex);
+		}
+	} else {
+		net->stats.rx_errors++;
+	}
+}
+
+static void mbim_rx_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	unsigned long flags;
+
+	if (req->status == 0 && req->actual > 0 && mbim->data_active)
+		mbim_parse_ntb(mbim, req->buf, req->actual);
+
+	if (mbim->data_active && ep->enabled && req->status != -ESHUTDOWN) {
+		req->length = MBIM_NTB_OUT_SIZE;
+		if (usb_ep_queue(ep, req, GFP_ATOMIC) == 0)
+			return;
+	}
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	list_add_tail(&req->list, &mbim->rx_reqs);
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+}
+
+static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	unsigned long flags;
+
+	if (req->status != 0)
+		mbim->net->stats.tx_errors++;
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	list_add_tail(&req->list, &mbim->tx_reqs);
+	if (mbim->data_active)
+		netif_wake_queue(mbim->net);
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+}
+
+static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
+{
+	struct f_mbim **priv = netdev_priv(net);
+	struct f_mbim *mbim = *priv;
+	struct usb_request *req;
+	unsigned long flags;
+	u8 *buf;
+	u32 data_off, ndp_off, total;
+	int status;
+
+	if (!mbim || !mbim->data_active || !mbim->in_ep || !mbim->in_ep->enabled) {
+		net->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	if (skb->len == 0 || skb->len > MBIM_NTB_IN_SIZE - 128) {
+		net->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	if (list_empty(&mbim->tx_reqs)) {
+		netif_stop_queue(net);
+		spin_unlock_irqrestore(&mbim->io_lock, flags);
+		return NETDEV_TX_BUSY;
+	}
+	req = list_first_entry(&mbim->tx_reqs, struct usb_request, list);
+	list_del(&req->list);
+	if (list_empty(&mbim->tx_reqs))
+		netif_stop_queue(net);
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+
+	buf = req->buf;
+	if (mbim->is_ntb32) {
+		struct usb_cdc_ncm_nth32 *nth = (void *)buf;
+		struct usb_cdc_ncm_ndp32 *ndp;
+
+		ndp_off = ALIGN(sizeof(*nth), 4);
+		data_off = ALIGN(ndp_off + sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe32), 4);
+		total = data_off + skb->len;
+		memset(buf, 0, data_off);
+
+		nth->dwSignature = cpu_to_le32(USB_CDC_NCM_NTH32_SIGN);
+		nth->wHeaderLength = cpu_to_le16(sizeof(*nth));
+		nth->wSequence = cpu_to_le16(mbim->tx_seq++);
+		nth->dwBlockLength = cpu_to_le32(total);
+		nth->dwNdpIndex = cpu_to_le32(ndp_off);
+
+		ndp = (void *)(buf + ndp_off);
+		ndp->dwSignature = cpu_to_le32(USB_CDC_MBIM_NDP32_IPS_SIGN);
+		ndp->wLength = cpu_to_le16(sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe32));
+		ndp->dwNextNdpIndex = 0;
+		ndp->dpe32[0].dwDatagramIndex = cpu_to_le32(data_off);
+		ndp->dpe32[0].dwDatagramLength = cpu_to_le32(skb->len);
+	} else {
+		struct usb_cdc_ncm_nth16 *nth = (void *)buf;
+		struct usb_cdc_ncm_ndp16 *ndp;
+
+		ndp_off = ALIGN(sizeof(*nth), 4);
+		data_off = ALIGN(ndp_off + sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe16), 4);
+		total = data_off + skb->len;
+		memset(buf, 0, data_off);
+
+		nth->dwSignature = cpu_to_le32(USB_CDC_NCM_NTH16_SIGN);
+		nth->wHeaderLength = cpu_to_le16(sizeof(*nth));
+		nth->wSequence = cpu_to_le16(mbim->tx_seq++);
+		nth->wBlockLength = cpu_to_le16(total);
+		nth->wNdpIndex = cpu_to_le16(ndp_off);
+
+		ndp = (void *)(buf + ndp_off);
+		ndp->dwSignature = cpu_to_le32(USB_CDC_MBIM_NDP16_IPS_SIGN);
+		ndp->wLength = cpu_to_le16(sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe16));
+		ndp->wNextNdpIndex = 0;
+		ndp->dpe16[0].wDatagramIndex = cpu_to_le16(data_off);
+		ndp->dpe16[0].wDatagramLength = cpu_to_le16(skb->len);
+	}
+
+	skb_copy_bits(skb, 0, buf + data_off, skb->len);
+	req->length = total;
+	req->zero = (total % mbim->in_ep->maxpacket) == 0;
+	net->stats.tx_packets++;
+	net->stats.tx_bytes += skb->len;
+	dev_kfree_skb_any(skb);
+
+	status = usb_ep_queue(mbim->in_ep, req, GFP_ATOMIC);
+	if (status < 0) {
+		net->stats.tx_errors++;
+		spin_lock_irqsave(&mbim->io_lock, flags);
+		list_add_tail(&req->list, &mbim->tx_reqs);
+		netif_wake_queue(net);
+		spin_unlock_irqrestore(&mbim->io_lock, flags);
+	}
+	return NETDEV_TX_OK;
+}
+
+static int mbim_net_open(struct net_device *net)
+{
+	struct f_mbim **priv = netdev_priv(net);
+	struct f_mbim *mbim = *priv;
+
+	if (mbim && mbim->data_active)
+		netif_start_queue(net);
+	return 0;
+}
+
+static int mbim_net_stop(struct net_device *net)
+{
+	netif_stop_queue(net);
+	return 0;
+}
+
+static const struct net_device_ops mbim_netdev_ops = {
+	.ndo_open	= mbim_net_open,
+	.ndo_stop	= mbim_net_stop,
+	.ndo_start_xmit	= mbim_net_xmit,
+};
+
+static void mbim_net_setup(struct net_device *net)
+{
+	net->netdev_ops		= &mbim_netdev_ops;
+	net->type		= ARPHRD_NONE;
+	net->flags		= IFF_NOARP | IFF_POINTOPOINT | IFF_MULTICAST;
+	net->hard_header_len	= 0;
+	net->addr_len		= 0;
+	net->mtu		= MBIM_DEFAULT_MTU;
+	net->tx_queue_len	= 1000;
+}
+
+/*-------------------------------------------------------------------------*/
+/* Endpoint request allocation / data enable & disable */
+
+static void mbim_free_io_reqs(struct f_mbim *mbim)
+{
+	struct usb_request *req, *tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	list_for_each_entry_safe(req, tmp, &mbim->tx_reqs, list) {
+		list_del(&req->list);
+		kfree(req->buf);
+		usb_ep_free_request(mbim->in_ep, req);
+	}
+	list_for_each_entry_safe(req, tmp, &mbim->rx_reqs, list) {
+		list_del(&req->list);
+		kfree(req->buf);
+		usb_ep_free_request(mbim->out_ep, req);
+	}
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+}
+
+static int mbim_alloc_io_reqs(struct f_mbim *mbim)
+{
+	int i;
+
+	for (i = 0; i < MBIM_QDEPTH; i++) {
+		struct usb_request *req;
+
+		req = usb_ep_alloc_request(mbim->in_ep, GFP_ATOMIC);
+		if (!req)
+			goto err;
+		req->buf = kmalloc(MBIM_NTB_IN_SIZE, GFP_ATOMIC);
+		if (!req->buf) {
+			usb_ep_free_request(mbim->in_ep, req);
+			goto err;
+		}
+		req->complete = mbim_tx_complete;
+		req->context = mbim;
+		list_add_tail(&req->list, &mbim->tx_reqs);
+
+		req = usb_ep_alloc_request(mbim->out_ep, GFP_ATOMIC);
+		if (!req)
+			goto err;
+		req->buf = kmalloc(MBIM_NTB_OUT_SIZE, GFP_ATOMIC);
+		if (!req->buf) {
+			usb_ep_free_request(mbim->out_ep, req);
+			goto err;
+		}
+		req->length = MBIM_NTB_OUT_SIZE;
+		req->complete = mbim_rx_complete;
+		req->context = mbim;
+		list_add_tail(&req->list, &mbim->rx_reqs);
+	}
+	return 0;
+err:
+	mbim_free_io_reqs(mbim);
+	return -ENOMEM;
+}
+
+static void mbim_start_rx(struct f_mbim *mbim)
+{
+	struct usb_request *req;
+	unsigned long flags;
+
+	for (;;) {
+		spin_lock_irqsave(&mbim->io_lock, flags);
+		if (list_empty(&mbim->rx_reqs)) {
+			spin_unlock_irqrestore(&mbim->io_lock, flags);
+			break;
+		}
+		req = list_first_entry(&mbim->rx_reqs, struct usb_request, list);
+		list_del(&req->list);
+		spin_unlock_irqrestore(&mbim->io_lock, flags);
+
+		req->length = MBIM_NTB_OUT_SIZE;
+		if (usb_ep_queue(mbim->out_ep, req, GFP_ATOMIC) < 0) {
+			spin_lock_irqsave(&mbim->io_lock, flags);
+			list_add_tail(&req->list, &mbim->rx_reqs);
+			spin_unlock_irqrestore(&mbim->io_lock, flags);
+			break;
+		}
+	}
+}
+
+/*-------------------------------------------------------------------------*/
+/* USB Control Requests (Class-Specific MBIM/NCM) */
+
+static struct usb_cdc_ncm_ntb_parameters mbim_ntb_params = {
+	.wLength			= cpu_to_le16(sizeof(mbim_ntb_params)),
+	.bmNtbFormatsSupported		= cpu_to_le16(0x0003), /* NTB16 + NTB32 */
+	.dwNtbInMaxSize			= cpu_to_le32(MBIM_NTB_IN_SIZE),
+	.wNdpInDivisor			= cpu_to_le16(4),
+	.wNdpInPayloadRemainder		= cpu_to_le16(0),
+	.wNdpInAlignment		= cpu_to_le16(4),
+	.dwNtbOutMaxSize		= cpu_to_le32(MBIM_NTB_OUT_SIZE),
+	.wNdpOutDivisor			= cpu_to_le16(4),
+	.wNdpOutPayloadRemainder	= cpu_to_le16(0),
+	.wNdpOutAlignment		= cpu_to_le16(4),
+	.wNtbOutMaxDatagrams		= cpu_to_le16(MBIM_MAX_DGRAMS),
+};
+
+static int mbim_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+	struct usb_composite_dev *cdev = f->config->cdev;
+	struct usb_request *req = cdev->req;
+	u16 w_index = le16_to_cpu(ctrl->wIndex);
+	u16 w_value = le16_to_cpu(ctrl->wValue);
+	u16 w_length = le16_to_cpu(ctrl->wLength);
+	int value = -EOPNOTSUPP;
+	unsigned long flags;
+
+	if (w_index != mbim->ctrl_id)
+		return -EOPNOTSUPP;
+
+	switch ((ctrl->bRequestType << 8) | ctrl->bRequest) {
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_SEND_ENCAPSULATED_COMMAND:
+		if (w_length == 0 || w_length > MBIM_MAX_CTRL_MSG)
+			return -EINVAL;
+		req->context = mbim;
+		req->complete = mbim_ep0_cmd_complete;
+		value = w_length;
+		break;
+
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_ENCAPSULATED_RESPONSE: {
+		struct mbim_ctrl_msg *msg = NULL;
+
+		spin_lock_irqsave(&mbim->ctrl_lock, flags);
+		if (!list_empty(&mbim->rsp_queue)) {
+			msg = list_first_entry(&mbim->rsp_queue,
+					       struct mbim_ctrl_msg, list);
+			list_del(&msg->list);
+			mbim->rsp_qlen--;
+			kfree(mbim->pending_rsp);
+			mbim->pending_rsp = msg;
+		}
+		spin_unlock_irqrestore(&mbim->ctrl_lock, flags);
+
+		if (msg) {
+			value = min_t(u16, w_length, msg->len);
+			memcpy(req->buf, msg->data, value);
+			req->context = mbim;
+			req->complete = mbim_ep0_rsp_complete;
+		} else {
+			value = 0;
+		}
+		break;
+	}
+
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| MBIM_USB_REQ_RESET_FUNCTION:
+		mbim_clear_ctrl_queues(mbim);
+		value = 0;
+		break;
+
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_NTB_PARAMETERS:
+		value = min_t(u16, w_length, sizeof(mbim_ntb_params));
+		memcpy(req->buf, &mbim_ntb_params, value);
+		break;
+
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_NTB_FORMAT:
+		value = min_t(u16, w_length, 2);
+		put_unaligned_le16(mbim->is_ntb32 ? 1 : 0, req->buf);
+		break;
+
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_SET_NTB_FORMAT:
+		if (w_value == 0)
+			mbim->is_ntb32 = false;
+		else if (w_value == 1)
+			mbim->is_ntb32 = true;
+		else
+			return -EINVAL;
+		value = 0;
+		break;
+
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_NTB_INPUT_SIZE:
+		value = min_t(u16, w_length, 4);
+		put_unaligned_le32(mbim->ntb_input_size, req->buf);
+		break;
+
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_SET_NTB_INPUT_SIZE:
+		/* Handle in data stage safely */
+		value = min_t(u16, w_length, 4);
+		mbim->ntb_input_size = MBIM_NTB_IN_SIZE;
+		break;
+
+	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_GET_MAX_DATAGRAM_SIZE:
+		value = min_t(u16, w_length, 2);
+		put_unaligned_le16(mbim->max_dgram_size, req->buf);
+		break;
+
+	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
+		| USB_CDC_SET_MAX_DATAGRAM_SIZE:
+		value = min_t(u16, w_length, 2);
+		mbim->max_dgram_size = MBIM_DEFAULT_MTU;
+		break;
+
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	if (value >= 0) {
+		req->zero = (value < w_length);
+		req->length = value;
+		value = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
+	}
+	return value;
+}
+
+static int mbim_set_alt(struct usb_function *f, unsigned int intf, unsigned int alt)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+	struct usb_composite_dev *cdev = f->config->cdev;
+	int ret;
+
+	if (intf == mbim->ctrl_id) {
+		if (mbim->notify_ep->enabled)
+			usb_ep_disable(mbim->notify_ep);
+		ret = config_ep_by_speed(cdev->gadget, f, mbim->notify_ep);
+		if (ret)
+			return ret;
+		ret = usb_ep_enable(mbim->notify_ep);
+		if (ret)
+			return ret;
+		mbim_do_notify(mbim);
+		return 0;
+	}
+
+	if (intf == mbim->data_id) {
+		if (mbim->data_active) {
+			mbim->data_active = false;
+			netif_carrier_off(mbim->net);
+			netif_stop_queue(mbim->net);
+			if (mbim->in_ep->enabled)
+				usb_ep_disable(mbim->in_ep);
+			if (mbim->out_ep->enabled)
+				usb_ep_disable(mbim->out_ep);
+		}
+		if (alt == 1) {
+			ret = config_ep_by_speed(cdev->gadget, f, mbim->in_ep);
+			if (ret)
+				return ret;
+			ret = config_ep_by_speed(cdev->gadget, f, mbim->out_ep);
+			if (ret)
+				return ret;
+			ret = usb_ep_enable(mbim->in_ep);
+			if (ret)
+				return ret;
+			ret = usb_ep_enable(mbim->out_ep);
+			if (ret) {
+				usb_ep_disable(mbim->in_ep);
+				return ret;
+			}
+			mbim->data_active = true;
+			mbim_start_rx(mbim);
+			netif_carrier_on(mbim->net);
+			netif_wake_queue(mbim->net);
+		}
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int mbim_get_alt(struct usb_function *f, unsigned int intf)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+
+	if (intf == mbim->ctrl_id)
+		return 0;
+	if (intf == mbim->data_id)
+		return mbim->data_active ? 1 : 0;
+	return -EINVAL;
+}
+
+static void mbim_disable(struct usb_function *f)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+
+	mbim->data_active = false;
+	netif_carrier_off(mbim->net);
+	netif_stop_queue(mbim->net);
+	if (mbim->notify_ep && mbim->notify_ep->enabled)
+		usb_ep_disable(mbim->notify_ep);
+	if (mbim->in_ep && mbim->in_ep->enabled)
+		usb_ep_disable(mbim->in_ep);
+	if (mbim->out_ep && mbim->out_ep->enabled)
+		usb_ep_disable(mbim->out_ep);
+	mbim_clear_ctrl_queues(mbim);
+}
+
+static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+	struct f_mbim_opts *opts = container_of(f->fi, struct f_mbim_opts, func_inst);
+	struct usb_composite_dev *cdev = c->cdev;
+	struct usb_string *us;
+	struct usb_ep *ep;
+	int status;
+
+	mutex_lock(&opts->lock);
+	if (!opts->bound) {
+		struct f_mbim **priv = netdev_priv(opts->net);
+		*priv = mbim;
+		status = register_netdev(opts->net);
+		if (status) {
+			mutex_unlock(&opts->lock);
+			return status;
+		}
+		opts->bound = true;
+	} else {
+		struct f_mbim **priv = netdev_priv(opts->net);
+		*priv = mbim;
+	}
+	mutex_unlock(&opts->lock);
+	mbim->net = opts->net;
+
+	us = usb_gstrings_attach(cdev, mbim_strings, ARRAY_SIZE(mbim_string_defs));
+	if (IS_ERR(us))
+		return PTR_ERR(us);
+
+	mbim_ctrl_intf.iInterface = us[0].id;
+	mbim_data_intf.iInterface = us[1].id;
+	mbim_iad_desc.iFunction = us[2].id;
+
+	status = usb_interface_id(c, f);
+	if (status < 0)
+		return status;
+	mbim->ctrl_id = status;
+	mbim_iad_desc.bFirstInterface = status;
+	mbim_ctrl_intf.bInterfaceNumber = status;
+	mbim_union_desc.bMasterInterface0 = status;
+
+	status = usb_interface_id(c, f);
+	if (status < 0)
+		return status;
+	mbim->data_id = status;
+	mbim_data_nop_intf.bInterfaceNumber = status;
+	mbim_data_intf.bInterfaceNumber = status;
+	mbim_union_desc.bSlaveInterface0 = status;
+
+	ep = usb_ep_autoconfig(cdev->gadget, &mbim_fs_in_desc);
+	if (!ep)
+		return -ENODEV;
+	mbim->in_ep = ep;
+
+	ep = usb_ep_autoconfig(cdev->gadget, &mbim_fs_out_desc);
+	if (!ep)
+		return -ENODEV;
+	mbim->out_ep = ep;
+
+	ep = usb_ep_autoconfig(cdev->gadget, &mbim_fs_notify_desc);
+	if (!ep)
+		return -ENODEV;
+	mbim->notify_ep = ep;
+
+	mbim->notify_req = usb_ep_alloc_request(mbim->notify_ep, GFP_KERNEL);
+	if (!mbim->notify_req)
+		return -ENOMEM;
+	mbim->notify_req->buf = kzalloc(sizeof(struct usb_cdc_notification), GFP_KERNEL);
+	if (!mbim->notify_req->buf)
+		return -ENOMEM;
+	mbim->notify_req->complete = mbim_notify_complete;
+	mbim->notify_req->context = mbim;
+
+	mbim_hs_in_desc.bEndpointAddress = mbim_fs_in_desc.bEndpointAddress;
+	mbim_hs_out_desc.bEndpointAddress = mbim_fs_out_desc.bEndpointAddress;
+	mbim_hs_notify_desc.bEndpointAddress = mbim_fs_notify_desc.bEndpointAddress;
+	mbim_ss_in_desc.bEndpointAddress = mbim_fs_in_desc.bEndpointAddress;
+	mbim_ss_out_desc.bEndpointAddress = mbim_fs_out_desc.bEndpointAddress;
+	mbim_ss_notify_desc.bEndpointAddress = mbim_fs_notify_desc.bEndpointAddress;
+
+	status = usb_assign_descriptors(f, mbim_fs_function, mbim_hs_function,
+					mbim_ss_function, NULL);
+	if (status)
+		return status;
+
+	status = mbim_alloc_io_reqs(mbim);
+	if (status) {
+		usb_free_all_descriptors(f);
+		return status;
+	}
+
+	mutex_lock(&mbim_dev_mutex);
+	g_mbim = mbim;
+	mbim->misc.minor = MISC_DYNAMIC_MINOR;
+	mbim->misc.name = "mbim_ctrl";
+	mbim->misc.fops = &mbim_ctrl_fops;
+	mbim->misc.mode = 0660;
+	if (misc_register(&mbim->misc) == 0)
+		mbim->misc_registered = true;
+	mutex_unlock(&mbim_dev_mutex);
+
+	return 0;
+}
+
+static void mbim_unbind(struct usb_configuration *c, struct usb_function *f)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+
+	mbim->data_active = false;
+	netif_carrier_off(mbim->net);
+	netif_stop_queue(mbim->net);
+
+	mutex_lock(&mbim_dev_mutex);
+	if (mbim->misc_registered) {
+		misc_deregister(&mbim->misc);
+		mbim->misc_registered = false;
+	}
+	if (g_mbim == mbim)
+		g_mbim = NULL;
+	mutex_unlock(&mbim_dev_mutex);
+
+	mbim_clear_ctrl_queues(mbim);
+	mbim_free_io_reqs(mbim);
+
+	if (mbim->notify_req) {
+		kfree(mbim->notify_req->buf);
+		usb_ep_free_request(mbim->notify_ep, mbim->notify_req);
+		mbim->notify_req = NULL;
+	}
+	usb_free_all_descriptors(f);
+}
+
+/*-------------------------------------------------------------------------*/
+/* Configfs attributes & registration */
+
+static inline struct f_mbim_opts *to_f_mbim_opts(struct config_item *item)
+{
+	return container_of(to_config_group(item), struct f_mbim_opts,
+			    func_inst.group);
+}
+
+static ssize_t f_mbim_opts_ifname_show(struct config_item *item, char *page)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	ret = sprintf(page, "%s\n", opts->net ? opts->net->name : "");
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+CONFIGFS_ATTR_RO(f_mbim_opts_, ifname);
+
+static struct configfs_attribute *mbim_attrs[] = {
+	&f_mbim_opts_attr_ifname,
+	NULL,
+};
+
+static struct config_item_type mbim_func_type = {
+	.ct_attrs	= mbim_attrs,
+	.ct_owner	= THIS_MODULE,
+};
+
+static void mbim_free_inst(struct usb_function_instance *fi)
+{
+	struct f_mbim_opts *opts = container_of(fi, struct f_mbim_opts, func_inst);
+
+	if (opts->net) {
+		if (opts->bound)
+			unregister_netdev(opts->net);
+		free_netdev(opts->net);
+	}
+	kfree(opts);
+}
+
+static struct usb_function_instance *mbim_alloc_inst(void)
+{
+	struct f_mbim_opts *opts;
+
+	opts = kzalloc(sizeof(*opts), GFP_KERNEL);
+	if (!opts)
+		return ERR_PTR(-ENOMEM);
+	mutex_init(&opts->lock);
+	opts->func_inst.free_func_inst = mbim_free_inst;
+	opts->net = alloc_netdev(sizeof(struct f_mbim *), "mbim%d",
+				 NET_NAME_UNKNOWN, mbim_net_setup);
+	if (!opts->net) {
+		kfree(opts);
+		return ERR_PTR(-ENOMEM);
+	}
+	config_group_init_type_name(&opts->func_inst.group, "", &mbim_func_type);
+	return &opts->func_inst;
+}
+
+static void mbim_free(struct usb_function *f)
+{
+	struct f_mbim *mbim = func_to_mbim(f);
+	struct f_mbim_opts *opts = container_of(f->fi, struct f_mbim_opts, func_inst);
+
+	kfree(mbim);
+	mutex_lock(&opts->lock);
+	opts->refcnt--;
+	mutex_unlock(&opts->lock);
+}
+
+static struct usb_function *mbim_alloc(struct usb_function_instance *fi)
+{
+	struct f_mbim_opts *opts = container_of(fi, struct f_mbim_opts, func_inst);
+	struct f_mbim *mbim;
+
+	mbim = kzalloc(sizeof(*mbim), GFP_KERNEL);
+	if (!mbim)
+		return ERR_PTR(-ENOMEM);
+
+	spin_lock_init(&mbim->io_lock);
+	spin_lock_init(&mbim->ctrl_lock);
+	init_waitqueue_head(&mbim->ctrl_wq);
+	INIT_LIST_HEAD(&mbim->tx_reqs);
+	INIT_LIST_HEAD(&mbim->rx_reqs);
+	INIT_LIST_HEAD(&mbim->cmd_queue);
+	INIT_LIST_HEAD(&mbim->rsp_queue);
+	mbim->ntb_input_size = MBIM_NTB_IN_SIZE;
+	mbim->max_dgram_size = MBIM_DEFAULT_MTU;
+
+	mutex_lock(&opts->lock);
+	opts->refcnt++;
+	mutex_unlock(&opts->lock);
+
+	mbim->func.name		= "mbim";
+	mbim->func.bind		= mbim_bind;
+	mbim->func.unbind	= mbim_unbind;
+	mbim->func.set_alt	= mbim_set_alt;
+	mbim->func.get_alt	= mbim_get_alt;
+	mbim->func.disable	= mbim_disable;
+	mbim->func.setup	= mbim_setup;
+	mbim->func.free_func	= mbim_free;
+
+	return &mbim->func;
+}
+
+DECLARE_USB_FUNCTION_INIT(mbim, mbim_alloc_inst, mbim_alloc);
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("GalaxyNetMaster");
+MODULE_DESCRIPTION("USB CDC-MBIM 1.0 configfs gadget function");

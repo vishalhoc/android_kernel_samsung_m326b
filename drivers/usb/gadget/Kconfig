@@ -170,6 +170,9 @@ config USB_F_OBEX
 config USB_F_NCM
 	tristate
 
+config USB_F_MBIM
+	tristate
+
 config USB_F_ECM
 	tristate
 
@@ -280,6 +283,15 @@ config USB_CONFIGFS_NCM
 	  NCM is an advanced protocol for Ethernet encapsulation, allows
 	  grouping of several ethernet frames into one USB transfer and
 	  different alignment possibilities.
+
+config USB_CONFIGFS_MBIM
+	bool "Mobile Broadband Interface Model (CDC MBIM)"
+	depends on USB_CONFIGFS
+	depends on NET
+	select USB_F_MBIM
+	help
+	  MBIM 1.0 raw-IP cellular broadband gadget function with /dev/mbim_ctrl
+	  control-plane forwarding for userspace MBIM responders.
 
 config USB_CONFIGFS_ECM
 	bool "Ethernet Control Model (CDC ECM)"
