@@ -72,12 +72,12 @@
  *   - MS-Windows drivers sometimes emit undocumented requests.
  */
 
-static unsigned int rndis_dl_max_pkt_per_xfer = 16; /* Batch up to 16 bulk packets */
+static unsigned int rndis_dl_max_pkt_per_xfer = 36; /* Batch up to 36 bulk packets (~56KB < 65532) */
 module_param(rndis_dl_max_pkt_per_xfer, uint, 0644);
 MODULE_PARM_DESC(rndis_dl_max_pkt_per_xfer,
 	"Maximum packets per transfer for DL aggregation");
 
-static unsigned int rndis_ul_max_pkt_per_xfer = 16; /* Batch up to 16 bulk packets */
+static unsigned int rndis_ul_max_pkt_per_xfer = 28; /* Batch up to 28 bulk packets (28*2048=57344B < 65532B) */
 module_param(rndis_ul_max_pkt_per_xfer, uint, 0644);
 MODULE_PARM_DESC(rndis_ul_max_pkt_per_xfer,
 	"Maximum packets per transfer for UL aggregation");
@@ -946,6 +946,16 @@ rndis_bind(struct usb_configuration *c, struct usb_function *f)
 
 	rndis_set_param_medium(rndis->params, RNDIS_MEDIUM_802_3, 0);
 	rndis_set_host_mac(rndis->params, rndis->ethaddr);
+	if (rndis_ul_max_pkt_per_xfer < 1)
+		rndis_ul_max_pkt_per_xfer = 1;
+	if (rndis_ul_max_pkt_per_xfer > 28)
+		rndis_ul_max_pkt_per_xfer = 28; /* 28 * 2048 = 57344B < 65532B MTK mtu3 GPD_BUF_SIZE */
+	if (rndis_dl_max_pkt_per_xfer < 1)
+		rndis_dl_max_pkt_per_xfer = 1;
+	if (rndis_dl_max_pkt_per_xfer > 36)
+		rndis_dl_max_pkt_per_xfer = 36; /* 36 * 1580 = 56880B < 65532B MTK mtu3 GPD_BUF_SIZE */
+	rndis->port.ul_max_pkts_per_xfer = rndis_ul_max_pkt_per_xfer;
+	rndis->port.dl_max_pkts_per_xfer = rndis_dl_max_pkt_per_xfer;
 	rndis_set_max_pkt_xfer(rndis->params, rndis_ul_max_pkt_per_xfer);
 
 	if (rndis->manufacturer && rndis->vendorID &&

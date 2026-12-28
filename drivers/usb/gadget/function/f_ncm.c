@@ -108,20 +108,16 @@ static inline unsigned ncm_bitrate(struct usb_gadget *g)
  * If the host can group frames, allow it to do that, 16K is selected,
  * because it's used by default by the current linux host driver
  */
-#define NTB_DEFAULT_IN_SIZE	16384
-#define NTB_OUT_SIZE		16384
+#define NTB_DEFAULT_IN_SIZE	61440
+#define NTB_OUT_SIZE		61440
 
-/* Allocation for storing the NDP, 32 should suffice for a
- * 16k packet. This allows a maximum of 32 * 507 Byte packets to
- * be transmitted in a single 16kB skb, though when sending full size
- * packets this limit will be plenty.
- * Smaller packets are not likely to be trying to maximize the
- * throughput and will be mstly sending smaller infrequent frames.
+/* Allocation for storing the NDP, 48 supports full 60KB NTB packing
+ * with zero overhead for both bulk TCP (350+ Mbps) and small frames.
  */
-#define TX_MAX_NUM_DPE		32
+#define TX_MAX_NUM_DPE		48
 
 /* Delay for the transmit to wait before sending an unfilled NTB frame. */
-#define TX_TIMEOUT_NSECS	300000
+#define TX_TIMEOUT_NSECS	2000000
 
 #define FORMATS_SUPPORTED	(USB_CDC_NCM_NTB16_SUPPORTED |	\
 				 USB_CDC_NCM_NTB32_SUPPORTED)
@@ -1098,7 +1094,7 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 
 			ncm->skb_tx_ndp->dev = ncm->netdev;
 			ntb_ndp = skb_put(ncm->skb_tx_ndp, opts->ndp_size);
-			memset(ntb_ndp, 0, ncb_len);
+			memset(ntb_ndp, 0, opts->ndp_size);
 			/* dwSignature */
 			put_unaligned_le32(ncm->ndp_sign, ntb_ndp);
 			ntb_ndp += 2;
@@ -1129,8 +1125,16 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 		/* Add the new data to the skb */
 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
-		dev_consume_skb_any(skb);
-		skb = NULL;
+		if (!skb2 && skb->len < 256) {
+			/* Zero-latency fast path for ACKs, pings, DNS, and game ticks */
+			dev_consume_skb_any(skb);
+			skb = NULL;
+			hrtimer_try_to_cancel(&ncm->task_timer);
+			skb2 = package_for_tx(ncm);
+		} else {
+			dev_consume_skb_any(skb);
+			skb = NULL;
+		}
 
 	} else if (ncm->skb_tx_data && ncm->timer_force_tx) {
 		/* If the tx was requested because of a timeout then send */

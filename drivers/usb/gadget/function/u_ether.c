@@ -1015,6 +1015,10 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 		 * High-speed TCP bulk streams batch up to dl_max_pkts_per_xfer for full 350+ Mbps line rate!
 		 */
 		bool is_realtime_pkt = (skb->len < 256);
+		unsigned int eff_max_size = max_size;
+
+		if (dev->tx_req_bufsize && eff_max_size > dev->tx_req_bufsize)
+			eff_max_size = dev->tx_req_bufsize;
 
 		length = req->length;
 		dev_kfree_skb_any(skb);
@@ -1023,7 +1027,7 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 		dev->tx_skb_hold_count++;
 		if (!is_realtime_pkt
 				&& (dev->tx_skb_hold_count < dev->dl_max_pkts_per_xfer)
-				&& (length < (max_size - dev->net->mtu))) {
+				&& (length < (eff_max_size - dev->net->mtu))) {
 			if (dev->no_tx_req_used > u_ether_tx_req_threshold) {
 				list_add(&req->list, &dev->tx_reqs);
 				spin_unlock_irqrestore(&dev->req_lock, flags);
