@@ -33,6 +33,8 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/skbuff.h>
+#include <linux/hrtimer.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/usb/cdc.h>
 #include <linux/usb/composite.h>
@@ -41,12 +43,13 @@
 
 #define MBIM_MAX_CTRL_MSG	4096
 #define MBIM_CTRL_QUEUE_LIMIT	16
-#define MBIM_NTB_IN_SIZE	16384
-#define MBIM_NTB_OUT_SIZE	16384
+#define MBIM_NTB_IN_SIZE	32768
+#define MBIM_NTB_OUT_SIZE	32768
 #define MBIM_NTB_MIN_SIZE	2048
 #define MBIM_DEFAULT_MTU	1500
-#define MBIM_MAX_DGRAMS		16
-#define MBIM_QDEPTH		16
+#define MBIM_MAX_DGRAMS		32
+#define MBIM_QDEPTH		32
+#define MBIM_DEFAULT_AGG_US	150
 
 #define MBIM_USB_REQ_RESET_FUNCTION	0x05
 
@@ -61,6 +64,7 @@ struct f_mbim_opts {
 	struct net_device		*net;
 	bool				bound;
 	u16				ext_version;
+	u32				agg_us;
 	struct mutex			lock;
 	int				refcnt;
 };
@@ -77,6 +81,7 @@ struct f_mbim {
 	u32			ntb_input_size;
 	u16			max_dgram_size;
 	u16			tx_seq;
+	u32			agg_us;
 
 	struct usb_ep		*notify_ep;
 	struct usb_request	*notify_req;
@@ -88,6 +93,15 @@ struct f_mbim {
 	struct list_head	tx_reqs;
 	struct list_head	rx_reqs;
 	spinlock_t		io_lock;
+
+	/* Adaptive zero-latency NTB TX aggregator (protected by io_lock) */
+	struct usb_request	*tx_cur;
+	u32			tx_cur_count;
+	u32			tx_cur_data_end;
+	u32			tx_cur_dpe_off[MBIM_MAX_DGRAMS];
+	u32			tx_cur_dpe_len[MBIM_MAX_DGRAMS];
+	int			tx_in_flight;
+	struct hrtimer		tx_timer;
 
 	/* /dev/mbim_ctrl control message queues */
 	struct miscdevice	misc;
@@ -779,64 +793,41 @@ static void mbim_rx_complete(struct usb_ep *ep, struct usb_request *req)
 	spin_unlock_irqrestore(&mbim->io_lock, flags);
 }
 
-static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req)
+static u32 mbim_tx_data_start(bool is_ntb32)
 {
-	struct f_mbim *mbim = req->context;
-	unsigned long flags;
+	u32 ndp_off, ndp_sz;
 
-	if (req->status != 0)
-		mbim->net->stats.tx_errors++;
-
-	spin_lock_irqsave(&mbim->io_lock, flags);
-	list_add_tail(&req->list, &mbim->tx_reqs);
-	if (mbim->data_active)
-		netif_wake_queue(mbim->net);
-	spin_unlock_irqrestore(&mbim->io_lock, flags);
+	if (is_ntb32) {
+		ndp_off = ALIGN(sizeof(struct usb_cdc_ncm_nth32), 4);
+		ndp_sz = sizeof(struct usb_cdc_ncm_ndp32) +
+			 (MBIM_MAX_DGRAMS + 1) * sizeof(struct usb_cdc_ncm_dpe32);
+	} else {
+		ndp_off = ALIGN(sizeof(struct usb_cdc_ncm_nth16), 4);
+		ndp_sz = sizeof(struct usb_cdc_ncm_ndp16) +
+			 (MBIM_MAX_DGRAMS + 1) * sizeof(struct usb_cdc_ncm_dpe16);
+	}
+	return ALIGN(ndp_off + ndp_sz, 4);
 }
 
-static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
+/* Must be called with io_lock held. Finalizes tx_cur and returns it to queue. */
+static struct usb_request *mbim_tx_detach_locked(struct f_mbim *mbim, u32 *out_len)
 {
-	struct f_mbim **priv = netdev_priv(net);
-	struct f_mbim *mbim = *priv;
-	struct usb_request *req;
-	unsigned long flags;
+	struct usb_request *req = mbim->tx_cur;
 	u8 *buf;
-	u32 data_off, ndp_off, total;
-	int status;
+	u32 cnt, total, ndp_off, i;
 
-	if (!mbim || !mbim->data_active || !mbim->in_ep || !mbim->in_ep->enabled) {
-		net->stats.tx_dropped++;
-		dev_kfree_skb_any(skb);
-		return NETDEV_TX_OK;
-	}
-	if (skb->len == 0 || skb->len > MBIM_NTB_IN_SIZE - 128) {
-		net->stats.tx_dropped++;
-		dev_kfree_skb_any(skb);
-		return NETDEV_TX_OK;
-	}
-
-	spin_lock_irqsave(&mbim->io_lock, flags);
-	if (list_empty(&mbim->tx_reqs)) {
-		netif_stop_queue(net);
-		spin_unlock_irqrestore(&mbim->io_lock, flags);
-		return NETDEV_TX_BUSY;
-	}
-	req = list_first_entry(&mbim->tx_reqs, struct usb_request, list);
-	list_del(&req->list);
-	if (list_empty(&mbim->tx_reqs))
-		netif_stop_queue(net);
-	spin_unlock_irqrestore(&mbim->io_lock, flags);
+	if (!req || mbim->tx_cur_count == 0)
+		return NULL;
 
 	buf = req->buf;
+	cnt = mbim->tx_cur_count;
+	total = mbim->tx_cur_data_end;
+
 	if (mbim->is_ntb32) {
 		struct usb_cdc_ncm_nth32 *nth = (void *)buf;
 		struct usb_cdc_ncm_ndp32 *ndp;
 
 		ndp_off = ALIGN(sizeof(*nth), 4);
-		data_off = ALIGN(ndp_off + sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe32), 4);
-		total = data_off + skb->len;
-		memset(buf, 0, data_off);
-
 		nth->dwSignature = cpu_to_le32(USB_CDC_NCM_NTH32_SIGN);
 		nth->wHeaderLength = cpu_to_le16(sizeof(*nth));
 		nth->wSequence = cpu_to_le16(mbim->tx_seq++);
@@ -845,19 +836,20 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 
 		ndp = (void *)(buf + ndp_off);
 		ndp->dwSignature = cpu_to_le32(USB_CDC_MBIM_NDP32_IPS_SIGN);
-		ndp->wLength = cpu_to_le16(sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe32));
+		ndp->wLength = cpu_to_le16(sizeof(*ndp) +
+					   (cnt + 1) * sizeof(struct usb_cdc_ncm_dpe32));
 		ndp->dwNextNdpIndex = 0;
-		ndp->dpe32[0].dwDatagramIndex = cpu_to_le32(data_off);
-		ndp->dpe32[0].dwDatagramLength = cpu_to_le32(skb->len);
+		for (i = 0; i < cnt; i++) {
+			ndp->dpe32[i].dwDatagramIndex = cpu_to_le32(mbim->tx_cur_dpe_off[i]);
+			ndp->dpe32[i].dwDatagramLength = cpu_to_le32(mbim->tx_cur_dpe_len[i]);
+		}
+		ndp->dpe32[cnt].dwDatagramIndex = 0;
+		ndp->dpe32[cnt].dwDatagramLength = 0;
 	} else {
 		struct usb_cdc_ncm_nth16 *nth = (void *)buf;
 		struct usb_cdc_ncm_ndp16 *ndp;
 
 		ndp_off = ALIGN(sizeof(*nth), 4);
-		data_off = ALIGN(ndp_off + sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe16), 4);
-		total = data_off + skb->len;
-		memset(buf, 0, data_off);
-
 		nth->dwSignature = cpu_to_le32(USB_CDC_NCM_NTH16_SIGN);
 		nth->wHeaderLength = cpu_to_le16(sizeof(*nth));
 		nth->wSequence = cpu_to_le16(mbim->tx_seq++);
@@ -866,27 +858,177 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 
 		ndp = (void *)(buf + ndp_off);
 		ndp->dwSignature = cpu_to_le32(USB_CDC_MBIM_NDP16_IPS_SIGN);
-		ndp->wLength = cpu_to_le16(sizeof(*ndp) + 2 * sizeof(struct usb_cdc_ncm_dpe16));
+		ndp->wLength = cpu_to_le16(sizeof(*ndp) +
+					   (cnt + 1) * sizeof(struct usb_cdc_ncm_dpe16));
 		ndp->wNextNdpIndex = 0;
-		ndp->dpe16[0].wDatagramIndex = cpu_to_le16(data_off);
-		ndp->dpe16[0].wDatagramLength = cpu_to_le16(skb->len);
+		for (i = 0; i < cnt; i++) {
+			ndp->dpe16[i].wDatagramIndex = cpu_to_le16(mbim->tx_cur_dpe_off[i]);
+			ndp->dpe16[i].wDatagramLength = cpu_to_le16(mbim->tx_cur_dpe_len[i]);
+		}
+		ndp->dpe16[cnt].wDatagramIndex = 0;
+		ndp->dpe16[cnt].wDatagramLength = 0;
 	}
 
-	skb_copy_bits(skb, 0, buf + data_off, skb->len);
+	mbim->tx_cur = NULL;
+	mbim->tx_cur_count = 0;
+	mbim->tx_cur_data_end = 0;
+	mbim->tx_in_flight++;
+	*out_len = total;
+	return req;
+}
+
+static void mbim_tx_submit(struct f_mbim *mbim, struct usb_request *req, u32 total)
+{
+	unsigned long flags;
+	int status;
+
+	if (!req)
+		return;
+
 	req->length = total;
 	req->zero = (total % mbim->in_ep->maxpacket) == 0;
-	net->stats.tx_packets++;
-	net->stats.tx_bytes += skb->len;
-	dev_kfree_skb_any(skb);
+	if (!mbim->data_active || mbim->closing || !mbim->in_ep || !mbim->in_ep->enabled) {
+		spin_lock_irqsave(&mbim->io_lock, flags);
+		if (mbim->tx_in_flight > 0)
+			mbim->tx_in_flight--;
+		list_add_tail(&req->list, &mbim->tx_reqs);
+		spin_unlock_irqrestore(&mbim->io_lock, flags);
+		return;
+	}
 
 	status = usb_ep_queue(mbim->in_ep, req, GFP_ATOMIC);
 	if (status < 0) {
-		net->stats.tx_errors++;
+		mbim->net->stats.tx_errors++;
 		spin_lock_irqsave(&mbim->io_lock, flags);
+		if (mbim->tx_in_flight > 0)
+			mbim->tx_in_flight--;
 		list_add_tail(&req->list, &mbim->tx_reqs);
-		netif_wake_queue(net);
+		if (mbim->data_active)
+			netif_wake_queue(mbim->net);
 		spin_unlock_irqrestore(&mbim->io_lock, flags);
 	}
+}
+
+static enum hrtimer_restart mbim_tx_timer_fn(struct hrtimer *timer)
+{
+	struct f_mbim *mbim = container_of(timer, struct f_mbim, tx_timer);
+	struct usb_request *req = NULL;
+	u32 total = 0;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	if (mbim->data_active && !mbim->closing && mbim->tx_cur && mbim->tx_cur_count > 0)
+		req = mbim_tx_detach_locked(mbim, &total);
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+
+	if (req)
+		mbim_tx_submit(mbim, req, total);
+	return HRTIMER_NORESTART;
+}
+
+static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req)
+{
+	struct f_mbim *mbim = req->context;
+	struct usb_request *flush_req = NULL;
+	u32 flush_len = 0;
+	unsigned long flags;
+
+	if (req->status != 0)
+		mbim->net->stats.tx_errors++;
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	if (mbim->tx_in_flight > 0)
+		mbim->tx_in_flight--;
+	list_add_tail(&req->list, &mbim->tx_reqs);
+	if (mbim->data_active && !mbim->closing) {
+		/* Flush queued NTB immediately when pipe drains for zero idle latency */
+		if (mbim->tx_in_flight == 0 && mbim->tx_cur && mbim->tx_cur_count > 0) {
+			hrtimer_try_to_cancel(&mbim->tx_timer);
+			flush_req = mbim_tx_detach_locked(mbim, &flush_len);
+		}
+		netif_wake_queue(mbim->net);
+	}
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+
+	if (flush_req)
+		mbim_tx_submit(mbim, flush_req, flush_len);
+}
+
+static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
+{
+	struct f_mbim **priv = netdev_priv(net);
+	struct f_mbim *mbim = *priv;
+	struct usb_request *flush_req = NULL;
+	u32 flush_len = 0;
+	u32 data_start, put_off, max_ntb, agg_us;
+	unsigned long flags;
+
+	if (!mbim || !mbim->data_active || mbim->closing || !mbim->in_ep || !mbim->in_ep->enabled) {
+		net->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+	data_start = mbim_tx_data_start(mbim->is_ntb32);
+	max_ntb = min_t(u32, mbim->ntb_input_size, MBIM_NTB_IN_SIZE);
+	if (skb->len == 0 || skb->len > max_ntb - data_start - 4) {
+		net->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	/* Flush current NTB if this datagram won't fit or reached max datagrams */
+	if (mbim->tx_cur) {
+		put_off = ALIGN(mbim->tx_cur_data_end, 4);
+		if (mbim->tx_cur_count >= MBIM_MAX_DGRAMS || put_off + skb->len > max_ntb) {
+			flush_req = mbim_tx_detach_locked(mbim, &flush_len);
+			hrtimer_try_to_cancel(&mbim->tx_timer);
+		}
+	}
+
+	if (!mbim->tx_cur) {
+		if (list_empty(&mbim->tx_reqs)) {
+			netif_stop_queue(net);
+			spin_unlock_irqrestore(&mbim->io_lock, flags);
+			if (flush_req)
+				mbim_tx_submit(mbim, flush_req, flush_len);
+			return NETDEV_TX_BUSY;
+		}
+		mbim->tx_cur = list_first_entry(&mbim->tx_reqs, struct usb_request, list);
+		list_del(&mbim->tx_cur->list);
+		mbim->tx_cur_count = 0;
+		mbim->tx_cur_data_end = data_start;
+	}
+
+	put_off = ALIGN(mbim->tx_cur_data_end, 4);
+	skb_copy_bits(skb, 0, (u8 *)mbim->tx_cur->buf + put_off, skb->len);
+	mbim->tx_cur_dpe_off[mbim->tx_cur_count] = put_off;
+	mbim->tx_cur_dpe_len[mbim->tx_cur_count] = skb->len;
+	mbim->tx_cur_count++;
+	mbim->tx_cur_data_end = put_off + skb->len;
+	net->stats.tx_packets++;
+	net->stats.tx_bytes += skb->len;
+
+	agg_us = mbim->agg_us;
+	if (!flush_req) {
+		/* Zero-latency fast path: flush immediately when idle or agg disabled */
+		if (mbim->tx_in_flight == 0 || agg_us == 0 ||
+		    mbim->tx_cur_count >= MBIM_MAX_DGRAMS ||
+		    ALIGN(mbim->tx_cur_data_end, 4) + MBIM_DEFAULT_MTU > max_ntb) {
+			hrtimer_try_to_cancel(&mbim->tx_timer);
+			flush_req = mbim_tx_detach_locked(mbim, &flush_len);
+		} else if (mbim->tx_cur_count == 1) {
+			hrtimer_start(&mbim->tx_timer, ns_to_ktime((u64)agg_us * 1000ULL),
+				      HRTIMER_MODE_REL);
+		}
+	}
+	if (list_empty(&mbim->tx_reqs) && !mbim->tx_cur)
+		netif_stop_queue(net);
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
+
+	dev_kfree_skb_any(skb);
+	if (flush_req)
+		mbim_tx_submit(mbim, flush_req, flush_len);
 	return NETDEV_TX_OK;
 }
 
@@ -920,7 +1062,7 @@ static void mbim_net_setup(struct net_device *net)
 	net->hard_header_len	= 0;
 	net->addr_len		= 0;
 	net->mtu		= MBIM_DEFAULT_MTU;
-	net->tx_queue_len	= 1000;
+	net->tx_queue_len	= 2500;
 }
 
 /*-------------------------------------------------------------------------*/
@@ -936,6 +1078,13 @@ static void mbim_free_io_reqs(struct f_mbim *mbim)
 	INIT_LIST_HEAD(&rx_tmp);
 
 	spin_lock_irqsave(&mbim->io_lock, flags);
+	if (mbim->tx_cur) {
+		list_add_tail(&mbim->tx_cur->list, &mbim->tx_reqs);
+		mbim->tx_cur = NULL;
+		mbim->tx_cur_count = 0;
+		mbim->tx_cur_data_end = 0;
+	}
+	mbim->tx_in_flight = 0;
 	list_splice_init(&mbim->tx_reqs, &tx_tmp);
 	list_splice_init(&mbim->rx_reqs, &rx_tmp);
 	spin_unlock_irqrestore(&mbim->io_lock, flags);
@@ -1219,10 +1368,20 @@ static int mbim_get_alt(struct usb_function *f, unsigned int intf)
 static void mbim_disable(struct usb_function *f)
 {
 	struct f_mbim *mbim = func_to_mbim(f);
+	unsigned long flags;
 
 	mbim->data_active = false;
+	hrtimer_cancel(&mbim->tx_timer);
 	netif_carrier_off(mbim->net);
 	netif_stop_queue(mbim->net);
+	spin_lock_irqsave(&mbim->io_lock, flags);
+	if (mbim->tx_cur) {
+		list_add_tail(&mbim->tx_cur->list, &mbim->tx_reqs);
+		mbim->tx_cur = NULL;
+		mbim->tx_cur_count = 0;
+		mbim->tx_cur_data_end = 0;
+	}
+	spin_unlock_irqrestore(&mbim->io_lock, flags);
 	if (mbim->notify_ep && mbim->notify_ep->enabled)
 		usb_ep_disable(mbim->notify_ep);
 	if (mbim->in_ep && mbim->in_ep->enabled)
@@ -1315,6 +1474,7 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 
 	mbim_ext_desc.bcdMBIMExtendedVersion = cpu_to_le16(
 		opts->ext_version ? opts->ext_version : 0x0100);
+	mbim->agg_us = opts->agg_us;
 	status = usb_assign_descriptors(f, mbim_fs_function, mbim_hs_function,
 					mbim_ss_function, NULL);
 	if (status)
@@ -1444,9 +1604,45 @@ static ssize_t f_mbim_opts_ext_version_store(struct config_item *item,
 
 CONFIGFS_ATTR(f_mbim_opts_, ext_version);
 
+static ssize_t f_mbim_opts_agg_us_show(struct config_item *item, char *page)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	ret = sprintf(page, "%u\n", opts->agg_us);
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+static ssize_t f_mbim_opts_agg_us_store(struct config_item *item,
+					const char *page, size_t len)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(page, 0, &val);
+	if (ret)
+		return ret;
+	if (val > 2000)
+		return -EINVAL;
+	mutex_lock(&opts->lock);
+	opts->agg_us = val;
+	mutex_unlock(&opts->lock);
+	mutex_lock(&mbim_dev_mutex);
+	if (g_mbim && !g_mbim->closing)
+		g_mbim->agg_us = val;
+	mutex_unlock(&mbim_dev_mutex);
+	return len;
+}
+
+CONFIGFS_ATTR(f_mbim_opts_, agg_us);
+
 static struct configfs_attribute *mbim_attrs[] = {
 	&f_mbim_opts_attr_ifname,
 	&f_mbim_opts_attr_ext_version,
+	&f_mbim_opts_attr_agg_us,
 	NULL,
 };
 
@@ -1476,6 +1672,7 @@ static struct usb_function_instance *mbim_alloc_inst(void)
 		return ERR_PTR(-ENOMEM);
 	mutex_init(&opts->lock);
 	opts->ext_version = 0x0100;
+	opts->agg_us = MBIM_DEFAULT_AGG_US;
 	opts->func_inst.free_func_inst = mbim_free_inst;
 	opts->net = alloc_netdev(sizeof(struct f_mbim *), "mbim%d",
 				 NET_NAME_UNKNOWN, mbim_net_setup);
@@ -1515,8 +1712,11 @@ static struct usb_function *mbim_alloc(struct usb_function_instance *fi)
 	INIT_LIST_HEAD(&mbim->rx_reqs);
 	INIT_LIST_HEAD(&mbim->cmd_queue);
 	INIT_LIST_HEAD(&mbim->rsp_queue);
+	hrtimer_init(&mbim->tx_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	mbim->tx_timer.function = mbim_tx_timer_fn;
 	mbim->ntb_input_size = MBIM_NTB_IN_SIZE;
 	mbim->max_dgram_size = MBIM_DEFAULT_MTU;
+	mbim->agg_us = opts->agg_us;
 
 	mutex_lock(&opts->lock);
 	opts->refcnt++;
