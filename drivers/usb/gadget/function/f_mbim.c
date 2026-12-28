@@ -59,6 +59,7 @@ struct f_mbim_opts {
 	struct usb_function_instance	func_inst;
 	struct net_device		*net;
 	bool				bound;
+	u16				ext_version;
 	struct mutex			lock;
 	int				refcnt;
 };
@@ -1263,6 +1264,8 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 	mbim_ss_out_desc.bEndpointAddress = mbim_fs_out_desc.bEndpointAddress;
 	mbim_ss_notify_desc.bEndpointAddress = mbim_fs_notify_desc.bEndpointAddress;
 
+	mbim_ext_desc.bcdMBIMExtendedVersion = cpu_to_le16(
+		opts->ext_version ? opts->ext_version : 0x0100);
 	status = usb_assign_descriptors(f, mbim_fs_function, mbim_hs_function,
 					mbim_ss_function, NULL);
 	if (status)
@@ -1337,8 +1340,40 @@ static ssize_t f_mbim_opts_ifname_show(struct config_item *item, char *page)
 
 CONFIGFS_ATTR_RO(f_mbim_opts_, ifname);
 
+static ssize_t f_mbim_opts_ext_version_show(struct config_item *item, char *page)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	int ret;
+
+	mutex_lock(&opts->lock);
+	ret = sprintf(page, "0x%04x\n", opts->ext_version ? opts->ext_version : 0x0100);
+	mutex_unlock(&opts->lock);
+	return ret;
+}
+
+static ssize_t f_mbim_opts_ext_version_store(struct config_item *item,
+					     const char *page, size_t len)
+{
+	struct f_mbim_opts *opts = to_f_mbim_opts(item);
+	u16 val;
+	int ret;
+
+	ret = kstrtou16(page, 0, &val);
+	if (ret)
+		return ret;
+	if (val != 0x0100 && val != 0x0200 && val != 0x0300 && val != 0x0400)
+		return -EINVAL;
+	mutex_lock(&opts->lock);
+	opts->ext_version = val;
+	mutex_unlock(&opts->lock);
+	return len;
+}
+
+CONFIGFS_ATTR(f_mbim_opts_, ext_version);
+
 static struct configfs_attribute *mbim_attrs[] = {
 	&f_mbim_opts_attr_ifname,
+	&f_mbim_opts_attr_ext_version,
 	NULL,
 };
 
@@ -1367,6 +1402,7 @@ static struct usb_function_instance *mbim_alloc_inst(void)
 	if (!opts)
 		return ERR_PTR(-ENOMEM);
 	mutex_init(&opts->lock);
+	opts->ext_version = 0x0100;
 	opts->func_inst.free_func_inst = mbim_free_inst;
 	opts->net = alloc_netdev(sizeof(struct f_mbim *), "mbim%d",
 				 NET_NAME_UNKNOWN, mbim_net_setup);
