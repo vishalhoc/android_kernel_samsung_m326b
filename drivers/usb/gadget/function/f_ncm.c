@@ -1199,6 +1199,7 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 	__le16		*ntb_data;
 	__le16		*ntb_ndp;
 	int		dgram_pad;
+	bool		small_fallback = false;
 
 	unsigned	max_size = min_t(unsigned, ncm->port.fixed_in_len,
 					 g_ncm_max_ntb_size ? g_ncm_max_ntb_size : NTB_DEFAULT_IN_SIZE);
@@ -1250,12 +1251,30 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 		}
 
 		if (!ncm->skb_tx_data) {
+			unsigned int alloc_sz = max_size;
+			unsigned int single_sz = opts->nth_size + div + rem +
+						 skb->len + div + rem +
+						 ndp_align + opts->ndp_size +
+						 (2 * dgram_idx_len);
+
 			ncb_len = opts->nth_size;
 			dgram_pad = ALIGN(ncb_len, div) + rem - ncb_len;
 			ncb_len += dgram_pad;
 
-			/* Create a new skb for the NTH and datagrams. */
-			ncm->skb_tx_data = alloc_skb(max_size, GFP_ATOMIC);
+			/* v65: avoid order-4 (64 KB) atomic allocs when agg_us==0, and fall back
+			 * to an exact single-datagram order-0 skb under memory pressure instead
+			 * of dropping packets!
+			 */
+			if (g_ncm_agg_us == 0 && single_sz < max_size) {
+				alloc_sz = single_sz;
+				small_fallback = true;
+			}
+			ncm->skb_tx_data = alloc_skb(alloc_sz, GFP_ATOMIC);
+			if (!ncm->skb_tx_data && alloc_sz > single_sz) {
+				alloc_sz = single_sz;
+				small_fallback = true;
+				ncm->skb_tx_data = alloc_skb(alloc_sz, GFP_ATOMIC);
+			}
 			if (!ncm->skb_tx_data)
 				goto err;
 
@@ -1291,8 +1310,8 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 			/* Note: we skip opts->next_ndp_index */
 		}
 
-		/* Delay the timer using live agg_us tunable. */
-		if (g_ncm_agg_us > 0)
+		/* v65: start aggregation timer once per fresh NTB (never push deadline forward) */
+		if (g_ncm_agg_us > 0 && ncm->ndp_dgram_count == 1 && !small_fallback)
 			hrtimer_start(&ncm->task_timer,
 				      ktime_set(0, (u64)g_ncm_agg_us * 1000ULL),
 				      HRTIMER_MODE_REL);
@@ -1315,13 +1334,15 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 			goto err;
 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
-		if (!skb2 && (g_ncm_agg_us == 0 || skb->len < 256)) {
+		if (!skb2 && (g_ncm_agg_us == 0 || skb->len < 256 || small_fallback)) {
 			/* Zero-latency fast path for agg_us=0, ACKs, pings, DNS, and game ticks */
 			dev_consume_skb_any(skb);
 			skb = NULL;
 			hrtimer_try_to_cancel(&ncm->task_timer);
 			skb2 = package_for_tx(ncm);
 		} else {
+			if (small_fallback)
+				tasklet_schedule(&ncm->tx_tasklet);
 			dev_consume_skb_any(skb);
 			skb = NULL;
 		}
@@ -1407,6 +1428,10 @@ static int ncm_unwrap_ntb(struct gether *port,
 	unsigned	crc_len = ncm->is_crc ? sizeof(uint32_t) : 0;
 	int		dgram_counter, ndp_loop = 0;
 
+	/* v65: verify NTH header fits before reading */
+	if (skb->len < opts->nth_size)
+		goto err;
+
 	/* dwSignature */
 	if (get_unaligned_le32(tmp) != opts->nth_sign) {
 		INFO(port->func.config->cdev, "Wrong NTH SIGN, skblen %d\n",
@@ -1434,9 +1459,11 @@ static int ncm_unwrap_ntb(struct gether *port,
 
 	/* Run through all the NDP's in the NTB */
 	do {
-		/* NCM 3.2 */
-		if (((ndp_index % 4) != 0) &&
-				(ndp_index < opts->nth_size)) {
+		/* NCM 3.2 (v65: fix && -> || and add strict bounds checks) */
+		if (((ndp_index % 4) != 0) ||
+		    (ndp_index < opts->nth_size) ||
+		    ((unsigned)ndp_index > skb->len) ||
+		    (opts->ndp_size > skb->len - (unsigned)ndp_index)) {
 			INFO(port->func.config->cdev, "Bad index: %#X\n",
 			     ndp_index);
 			goto err;
@@ -1460,7 +1487,8 @@ static int ncm_unwrap_ntb(struct gether *port,
 		 */
 		if ((ndp_len < opts->ndp_size
 				+ 2 * 2 * (opts->dgram_item_len * 2))
-				|| (ndp_len % opts->ndplen_align != 0)) {
+				|| (ndp_len % opts->ndplen_align != 0)
+				|| (ndp_len > skb->len - (unsigned)ndp_index)) {
 			INFO(port->func.config->cdev, "Bad NDP length: %#X\n",
 			     ndp_len);
 			goto err;
@@ -1629,7 +1657,6 @@ int gnm_ncm_fastpath_rx(struct sk_buff *skb)
 	__be16 sport, dport, new_dport;
 	u8 old_ttl;
 	u32 l4_off, pkt_len;
-	netdev_tx_t rc;
 
 	if (!READ_ONCE(g_ncm_fastpath) || !skb || in_irq())
 		return -1;
@@ -1748,15 +1775,10 @@ int gnm_ncm_fastpath_rx(struct sk_buff *skb)
 	skb->protocol = htons(ETH_P_IP);
 	skb->pkt_type = PACKET_HOST;
 
-	rc = net->netdev_ops->ndo_start_xmit(skb, net);
+	/* v65: route through eth0 fq_codel qdisc (eliminates BUSY drops & lockless xmit) */
+	dev_queue_xmit(skb);
 	rcu_read_unlock_bh();
 
-	if (unlikely(rc != NETDEV_TX_OK)) {
-		net->stats.tx_dropped++;
-		dev_kfree_skb_any(skb);
-		atomic64_inc(&g_ncm_fp_fallback);
-		return 0;
-	}
 	atomic64_inc(&g_ncm_fp_pkts);
 	atomic64_add(pkt_len, &g_ncm_fp_bytes);
 	return 0;

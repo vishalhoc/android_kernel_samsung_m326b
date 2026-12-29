@@ -1526,7 +1526,6 @@ int gnm_ccmni_tx_fastpath(struct sk_buff *skb)
 	struct ccmni_ctl_block *ctlb = ccmni_ctl_blk[0];
 	struct ccmni_instance *ccmni;
 	struct net_device *dev;
-	netdev_tx_t rc;
 
 	if (unlikely(!skb || !ctlb || !ctlb->ccci_ops))
 		return -1;
@@ -1545,11 +1544,11 @@ int gnm_ccmni_tx_fastpath(struct sk_buff *skb)
 	skb_reset_mac_header(skb);
 	skb_reset_mac_len(skb);
 	skb->protocol = htons(ETH_P_IP);
-	rc = ccmni_start_xmit(skb, dev);
-	if (unlikely(rc != NETDEV_TX_OK)) {
-		dev->stats.tx_dropped++;
-		dev_kfree_skb_any(skb);
-	}
+	/* v65: route through rmnet0 qdisc (mq 1:1 bulk + 1:2 ACK priority fq_codel)
+	 * and HARD_TX_LOCK instead of calling ccmni_start_xmit() locklessly.
+	 * Preserves netfilter/conntrack/routing bypass while eliminating UL ping loss.
+	 */
+	dev_queue_xmit(skb);
 	return 0;
 }
 

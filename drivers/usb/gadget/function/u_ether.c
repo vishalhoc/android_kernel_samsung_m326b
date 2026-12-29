@@ -117,10 +117,15 @@ static unsigned long long rec_data_len;
 static inline int qlen(struct usb_gadget *gadget, unsigned qmult)
 {
 	if (gadget_is_dualspeed(gadget) && (gadget->speed == USB_SPEED_HIGH ||
-					    gadget->speed == USB_SPEED_SUPER))
-		return qmult * DEFAULT_QLEN;
-	else
-		return DEFAULT_QLEN;
+					    gadget->speed == USB_SPEED_SUPER)) {
+		/* v66: clamp strictly below MTK mtu3 MAX_GPD_NUM (144) so
+		 * mtu3_prepare_transfer() never returns -EAGAIN and drops NTBs.
+		 */
+		int q = (int)(qmult * DEFAULT_QLEN);
+
+		return q > 128 ? 128 : q;
+	}
+	return DEFAULT_QLEN;
 }
 
 /*-------------------------------------------------------------------------*/
@@ -898,6 +903,17 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 		/* ignores USB_CDC_PACKET_TYPE_DIRECTED */
 	}
 
+	/* v65: check tx_reqs BEFORE dev->wrap() so a wrapped multi-frame skb is
+	 * never orphaned/leaked if tx_reqs is empty and we return NETDEV_TX_BUSY.
+	 */
+	spin_lock_irqsave(&dev->req_lock, flags);
+	if (list_empty(&dev->tx_reqs)) {
+		spin_unlock_irqrestore(&dev->req_lock, flags);
+		rndis_test_tx_busy++;
+		return NETDEV_TX_BUSY;
+	}
+	spin_unlock_irqrestore(&dev->req_lock, flags);
+
 	/*
 	 * No buffer copies needed, unless the network stack did it
 	 * or the hardware can't use skb buffers or there's not enough
@@ -956,6 +972,12 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 					okCnt, busyCnt);
 		spin_unlock_irqrestore(&dev->req_lock, flags);
 		rndis_test_tx_busy++;
+		/* v65: skb was already produced by dev->wrap(); free instead of leaking */
+		if (dev->wrap && skb) {
+			dev_kfree_skb_any(skb);
+			dev->net->stats.tx_dropped++;
+			return NETDEV_TX_OK;
+		}
 		U_ETHER_DBG("%s - TXBUSY\n", __func__);
 		return NETDEV_TX_BUSY;
 	}
@@ -1112,7 +1134,8 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	switch (retval) {
 	default:
 		U_ETHER_DBG("%s - tx queue err %d\n", __func__, retval);
-		dev->no_tx_req_used--;
+		if (multi_pkt_xfer && dev->no_tx_req_used > 0)
+			dev->no_tx_req_used--;
 		break;
 	case 0:
 		rndis_test_tx_usb_out++;
