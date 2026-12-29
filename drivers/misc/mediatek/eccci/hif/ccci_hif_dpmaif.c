@@ -78,7 +78,7 @@ struct hif_dpmaif_ctrl *dpmaif_ctrl;
 static unsigned int g_dp_uid_mask_count;
 
 #ifdef USING_BATCHING
-#define BATCHING_PUSH_THRESH 176
+#define BATCHING_PUSH_THRESH 32
 #endif
 
 /* =======================================================
@@ -580,9 +580,10 @@ static void dpmaif_traffic_monitor_func(unsigned long data)
 	unsigned long isr_rem_nsec;
 	int i, q_state = 0;
 
-	CCCI_ERROR_LOG(-1, TAG,
-		"[%s] g_dp_uid_mask_count = %u\n",
-		__func__, g_dp_uid_mask_count);
+	if (g_dp_uid_mask_count)
+		CCCI_REPEAT_LOG(-1, TAG,
+			"[%s] g_dp_uid_mask_count = %u\n",
+			__func__, g_dp_uid_mask_count);
 
 	for (i = 0; i < DPMAIF_TXQ_NUM; i++) {
 		if (hif_ctrl->txq[i].busy_count != 0) {
@@ -904,29 +905,36 @@ static int dpmaif_net_rx_push_thread(void *arg)
 #ifdef USING_BATCHING
 	struct list_head head, gro_head;
 	struct lhif_header *lhif_h;
-	int ccmni_id = 0;
+	int ccmni_id = 0, gro_id = -1, head_id = -1;
+	int gro_cnt = 0, head_cnt = 0;
 	int is_gro = 0;
 
 	INIT_LIST_HEAD(&head);
 	INIT_LIST_HEAD(&gro_head);
-	CCCI_BOOTUP_LOG(-1, TAG, "Using batch !!!\r\n");
+	CCCI_BOOTUP_LOG(-1, TAG, "Using batch (thresh=%d, per-netif) !!!\r\n",
+			BATCHING_PUSH_THRESH);
 #endif
+	set_user_nice(current, -10);
 
 	while (!kthread_should_stop()) {
 		if (skb_queue_empty(&queue->skb_list.skb_list)) {
 #ifdef USING_BATCHING
 			if (!list_empty(&gro_head)) {
-				ccmni_rx_list_push(MD_SYS1, ccmni_id,
+				ccmni_rx_list_push(MD_SYS1, gro_id,
 					&gro_head, true);
-				dpmaif_queue_broadcast_state(hif_ctrl, RX_FLUSH,
-					IN, queue->index);
 				INIT_LIST_HEAD(&gro_head);
+				gro_cnt = 0;
+				gro_id = -1;
 			}
 			if (!list_empty(&head)) {
-				ccmni_rx_list_push(MD_SYS1, ccmni_id,
+				ccmni_rx_list_push(MD_SYS1, head_id,
 					&head, false);
 				INIT_LIST_HEAD(&head);
+				head_cnt = 0;
+				head_id = -1;
 			}
+			dpmaif_queue_broadcast_state(hif_ctrl, RX_FLUSH,
+				IN, queue->index);
 #else
 			dpmaif_queue_broadcast_state(hif_ctrl, RX_FLUSH,
 				IN, queue->index);
@@ -959,23 +967,43 @@ static int dpmaif_net_rx_push_thread(void *arg)
 
 		ccmni_id = lhif_h->netif;
 		is_gro = ccmni_header(MD_SYS1, ccmni_id, skb);
+		if (is_gro < 0)
+			continue;
 		count++;
 
 		if (is_gro == 1) {
-			list_add_tail(&skb->list, &gro_head);
-			if (count >= BATCHING_PUSH_THRESH) {
-				ccmni_rx_list_push(MD_SYS1, ccmni_id,
+			if (!list_empty(&gro_head) && gro_id != ccmni_id) {
+				ccmni_rx_list_push(MD_SYS1, gro_id,
 					&gro_head, true);
 				INIT_LIST_HEAD(&gro_head);
-				count = 0;
+				gro_cnt = 0;
 			}
-		} else if (is_gro == 0) {
-			list_add_tail(&skb->list, &head);
-			if (count >= BATCHING_PUSH_THRESH) {
-				ccmni_rx_list_push(MD_SYS1, ccmni_id,
-					 &head, false);
+			gro_id = ccmni_id;
+			list_add_tail(&skb->list, &gro_head);
+			gro_cnt++;
+			if (gro_cnt >= BATCHING_PUSH_THRESH) {
+				ccmni_rx_list_push(MD_SYS1, gro_id,
+					&gro_head, true);
+				INIT_LIST_HEAD(&gro_head);
+				gro_cnt = 0;
+				gro_id = -1;
+			}
+		} else {
+			if (!list_empty(&head) && head_id != ccmni_id) {
+				ccmni_rx_list_push(MD_SYS1, head_id,
+					&head, false);
 				INIT_LIST_HEAD(&head);
-				count = 0;
+				head_cnt = 0;
+			}
+			head_id = ccmni_id;
+			list_add_tail(&skb->list, &head);
+			head_cnt++;
+			if (head_cnt >= BATCHING_PUSH_THRESH) {
+				ccmni_rx_list_push(MD_SYS1, head_id,
+					&head, false);
+				INIT_LIST_HEAD(&head);
+				head_cnt = 0;
+				head_id = -1;
 			}
 		}
 #else

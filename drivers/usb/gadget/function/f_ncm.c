@@ -106,7 +106,154 @@ static u32 g_ncm_max_ntb_size = 61440;
 static u32 g_ncm_fastpath;
 static atomic64_t g_ncm_fp_pkts = ATOMIC64_INIT(0);
 static atomic64_t g_ncm_fp_bytes = ATOMIC64_INIT(0);
+static atomic64_t g_ncm_fp_tx_pkts = ATOMIC64_INIT(0);
+static atomic64_t g_ncm_fp_tx_bytes = ATOMIC64_INIT(0);
 static atomic64_t g_ncm_fp_fallback = ATOMIC64_INIT(0);
+
+extern int gnm_ccmni_tx_fastpath(struct sk_buff *skb) __attribute__((weak));
+
+int gnm_ncm_fastpath_tx(struct sk_buff *skb)
+{
+	struct ethhdr *eth;
+	struct iphdr *iph;
+	struct nf_conntrack_tuple tuple;
+	struct nf_conntrack_tuple_hash *h;
+	struct nf_conn *ct;
+	const struct nf_conntrack_tuple *reply;
+	__be32 old_src, new_src;
+	__be16 sport, dport, new_sport;
+	u8 old_ttl;
+	u32 l4_off, pkt_len;
+
+	if (!READ_ONCE(g_ncm_fastpath) || !gnm_ccmni_tx_fastpath || !skb ||
+	    in_irq() || irqs_disabled())
+		return -1;
+	if (skb_is_nonlinear(skb) || skb_cloned(skb) ||
+	    skb->len < ETH_HLEN + sizeof(struct iphdr) + 8)
+		goto fallback;
+
+	eth = (struct ethhdr *)skb->data;
+	if (eth->h_proto != htons(ETH_P_IP))
+		goto fallback;
+	iph = (struct iphdr *)(skb->data + ETH_HLEN);
+	if (iph->version != 4 || iph->ihl != 5 || iph->ttl <= 1 ||
+	    (iph->frag_off & htons(IP_MF | IP_OFFSET)))
+		goto fallback;
+	if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP)
+		goto fallback;
+	pkt_len = ntohs(iph->tot_len);
+	l4_off = sizeof(struct iphdr);
+	if (pkt_len < l4_off + 8 || pkt_len > skb->len - ETH_HLEN)
+		goto fallback;
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th_chk;
+
+		if (pkt_len < l4_off + sizeof(struct tcphdr))
+			goto fallback;
+		th_chk = (struct tcphdr *)((u8 *)iph + l4_off);
+		if (th_chk->syn || th_chk->fin || th_chk->rst)
+			goto fallback;
+	}
+
+	sport = *(__be16 *)((u8 *)iph + l4_off);
+	dport = *(__be16 *)((u8 *)iph + l4_off + 2);
+	memset(&tuple, 0, sizeof(tuple));
+	tuple.src.l3num = AF_INET;
+	tuple.src.u3.ip = iph->saddr;
+	tuple.src.u.all = sport;
+	tuple.dst.protonum = iph->protocol;
+	tuple.dst.u3.ip = iph->daddr;
+	tuple.dst.u.all = dport;
+
+	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
+	if (!h)
+		goto fallback;
+	if (NF_CT_DIRECTION(h) != IP_CT_DIR_ORIGINAL) {
+		nf_ct_put(nf_ct_tuplehash_to_ctrack(h));
+		goto fallback;
+	}
+	ct = nf_ct_tuplehash_to_ctrack(h);
+	if (!test_bit(IPS_CONFIRMED_BIT, &ct->status) ||
+	    !test_bit(IPS_SRC_NAT_BIT, &ct->status)) {
+		nf_ct_put(ct);
+		goto fallback;
+	}
+	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	if (reply->src.l3num != AF_INET) {
+		nf_ct_put(ct);
+		goto fallback;
+	}
+	new_src = reply->dst.u3.ip;
+	new_sport = reply->dst.u.all;
+	nf_ct_put(ct);
+
+	skb_pull(skb, ETH_HLEN);
+	if (skb->len > pkt_len)
+		skb_trim(skb, pkt_len);
+	iph = (struct iphdr *)skb->data;
+	old_ttl = iph->ttl;
+	iph->ttl = old_ttl - 1;
+	csum_replace2(&iph->check, htons((u16)old_ttl << 8),
+		      htons((u16)(old_ttl - 1) << 8));
+	old_src = iph->saddr;
+	csum_replace4(&iph->check, old_src, new_src);
+	iph->saddr = new_src;
+
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th = (struct tcphdr *)(skb->data + l4_off);
+
+		inet_proto_csum_replace4(&th->check, skb, old_src, new_src, true);
+		if (sport != new_sport) {
+			inet_proto_csum_replace2(&th->check, skb, sport, new_sport, false);
+			th->source = new_sport;
+		}
+	} else {
+		struct udphdr *uh = (struct udphdr *)(skb->data + l4_off);
+
+		if (uh->check) {
+			inet_proto_csum_replace4(&uh->check, skb, old_src, new_src, true);
+			if (sport != new_sport)
+				inet_proto_csum_replace2(&uh->check, skb, sport, new_sport, false);
+		}
+		if (sport != new_sport)
+			uh->source = new_sport;
+	}
+
+	if (gnm_ccmni_tx_fastpath(skb) == 0) {
+		atomic64_inc(&g_ncm_fp_tx_pkts);
+		atomic64_add(pkt_len, &g_ncm_fp_tx_bytes);
+		return 0;
+	}
+	/* Restore header and Ethernet frame if rmnet0 was busy/unavailable */
+	iph->ttl = old_ttl;
+	csum_replace2(&iph->check, htons((u16)(old_ttl - 1) << 8),
+		      htons((u16)old_ttl << 8));
+	csum_replace4(&iph->check, new_src, old_src);
+	iph->saddr = old_src;
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th = (struct tcphdr *)(skb->data + l4_off);
+
+		inet_proto_csum_replace4(&th->check, skb, new_src, old_src, true);
+		if (sport != new_sport) {
+			inet_proto_csum_replace2(&th->check, skb, new_sport, sport, false);
+			th->source = sport;
+		}
+	} else {
+		struct udphdr *uh = (struct udphdr *)(skb->data + l4_off);
+
+		if (uh->check) {
+			inet_proto_csum_replace4(&uh->check, skb, new_src, old_src, true);
+			if (sport != new_sport)
+				inet_proto_csum_replace2(&uh->check, skb, new_sport, sport, false);
+		}
+		if (sport != new_sport)
+			uh->source = sport;
+	}
+	skb_push(skb, ETH_HLEN);
+fallback:
+	atomic64_inc(&g_ncm_fp_fallback);
+	return -1;
+}
 #define NCM_MAX_NDP_CHAIN	16
 
 static inline struct f_ncm *func_to_ncm(struct usb_function *f)
@@ -1326,9 +1473,10 @@ static int ncm_unwrap_ntb(struct gether *port,
 		do {
 			index = index2;
 			dg_len = dg_len2;
-			if (dg_len < 14 + crc_len) { /* ethernet hdr + crc */
+			if (dg_len < 14 + crc_len ||
+			    index > skb->len || dg_len > skb->len - index) {
 				INFO(port->func.config->cdev,
-				     "Bad dgram length: %#X\n", dg_len);
+				     "Bad dgram length: %#X (idx=%#X)\n", dg_len, index);
 				goto err;
 			}
 			if (ncm->is_crc) {
@@ -1354,13 +1502,15 @@ static int ncm_unwrap_ntb(struct gether *port,
 			 * Copy the data into a new skb.
 			 * This ensures the truesize is correct
 			 */
-			skb2 = netdev_alloc_skb_ip_align(ncm->netdev,
-							 dg_len - crc_len);
+			skb2 = netdev_alloc_skb(ncm->netdev,
+						(dg_len - crc_len) + 18);
 			if (skb2 == NULL)
 				goto err;
+			skb_reserve(skb2, 18);
 			skb_put_data(skb2, skb->data + index,
 				     dg_len - crc_len);
 
+			/* Queue for u_ether process_rx_w() so TX fast-path never runs in hardirq */
 			skb_queue_tail(list, skb2);
 
 			ndp_len -= 2 * (opts->dgram_item_len * 2);
@@ -1880,11 +2030,14 @@ CONFIGFS_ATTR(ncm_opts_, fastpath);
 
 static ssize_t ncm_opts_fastpath_stats_show(struct config_item *item, char *page)
 {
-	return sprintf(page, "enabled=%u\npkts=%lld\nbytes=%lld\nfallback=%lld\n",
+	return sprintf(page,
+		       "enabled=%u\npkts=%lld\nbytes=%lld\nfallback=%lld\ntx_pkts=%lld\ntx_bytes=%lld\n",
 		       READ_ONCE(g_ncm_fastpath),
 		       (long long)atomic64_read(&g_ncm_fp_pkts),
 		       (long long)atomic64_read(&g_ncm_fp_bytes),
-		       (long long)atomic64_read(&g_ncm_fp_fallback));
+		       (long long)atomic64_read(&g_ncm_fp_fallback),
+		       (long long)atomic64_read(&g_ncm_fp_tx_pkts),
+		       (long long)atomic64_read(&g_ncm_fp_tx_bytes));
 }
 
 CONFIGFS_ATTR_RO(ncm_opts_, fastpath_stats);

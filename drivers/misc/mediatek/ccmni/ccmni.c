@@ -66,7 +66,7 @@ struct ccmni_ctl_block *ccmni_ctl_blk[MAX_MD_NUM];
 
 /* Time in ns. This number must be less than 500ms. */
 #ifdef ENABLE_WQ_GRO
-long int gro_flush_timer __read_mostly = 2000000L;
+long int gro_flush_timer __read_mostly = 1000000L; /* v63: 1ms (halves worst-case GRO hold jitter) */
 #else
 long int gro_flush_timer;
 #endif
@@ -1468,7 +1468,15 @@ int ccmni_header(int md_id, int ccmni_idx, struct sk_buff *skb)
 			return -1;
 		}
 
+		if (ccmni_idx >= ctlb->ccci_ops->ccmni_num) {
+			dev_kfree_skb_any(skb);
+			return -1;
+		}
 		ccmni = ctlb->ccmni_inst[ccmni_idx];
+		if (unlikely(!ccmni || !ccmni->dev)) {
+			dev_kfree_skb_any(skb);
+			return -1;
+		}
 		dev = ccmni->dev;
 
 		iph = (struct iphdr *)skb->data;
@@ -1508,6 +1516,43 @@ int ccmni_header(int md_id, int ccmni_idx, struct sk_buff *skb)
 extern int gnm_mbim_fastpath_rx(struct sk_buff *skb) __attribute__((weak));
 extern int gnm_ncm_fastpath_rx(struct sk_buff *skb) __attribute__((weak));
 
+/*
+ * v63: Direct raw-IP upload fast-path for f_mbim/f_ncm -> rmnet0 (ccmni_idx=0).
+ * Always consumes skb when returning 0; returns -1 without touching skb if unavailable.
+ * Preserves MODEM_CAP_DATA_ACK_DVD ACK priority queueing via ccmni_start_xmit().
+ */
+int gnm_ccmni_tx_fastpath(struct sk_buff *skb)
+{
+	struct ccmni_ctl_block *ctlb = ccmni_ctl_blk[0];
+	struct ccmni_instance *ccmni;
+	struct net_device *dev;
+	netdev_tx_t rc;
+
+	if (unlikely(!skb || !ctlb || !ctlb->ccci_ops))
+		return -1;
+	ccmni = ctlb->ccmni_inst[0];
+	if (unlikely(!ccmni || !ccmni->dev || atomic_read(&ccmni->usage) <= 0))
+		return -1;
+	dev = ccmni->dev;
+	if (unlikely(!netif_running(dev) || netif_queue_stopped(dev)))
+		return -1;
+	if (unlikely(skb->len == 0 || skb->len > dev->mtu ||
+		     skb_headroom(skb) < sizeof(struct ccci_header)))
+		return -1;
+
+	skb->dev = dev;
+	skb_reset_network_header(skb);
+	skb_reset_mac_header(skb);
+	skb_reset_mac_len(skb);
+	skb->protocol = htons(ETH_P_IP);
+	rc = ccmni_start_xmit(skb, dev);
+	if (unlikely(rc != NETDEV_TX_OK)) {
+		dev->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+	}
+	return 0;
+}
+
 int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 			bool is_gro)
 {
@@ -1529,7 +1574,11 @@ int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 	if (!head || list_empty(head))
 		return 0;
 
+	if (ccmni_idx >= ctlb->ccci_ops->ccmni_num)
+		return -1;
 	ccmni = ctlb->ccmni_inst[ccmni_idx];
+	if (unlikely(!ccmni || !ccmni->dev))
+		return -1;
 
 	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim / f_ncm */
 	if (ccmni_idx == 0 && (gnm_mbim_fastpath_rx || gnm_ncm_fastpath_rx)) {
@@ -1539,10 +1588,12 @@ int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 		INIT_LIST_HEAD(&fp_keep);
 		list_for_each_entry_safe(fp_skb, fp_next, head, list) {
 			list_del_init(&fp_skb->list);
-			if (gnm_mbim_fastpath_rx && gnm_mbim_fastpath_rx(fp_skb) == 0)
-				continue;
-			if (gnm_ncm_fastpath_rx && gnm_ncm_fastpath_rx(fp_skb) == 0)
-				continue;
+			if (fp_skb->protocol == htons(ETH_P_IP)) {
+				if (gnm_mbim_fastpath_rx && gnm_mbim_fastpath_rx(fp_skb) == 0)
+					continue;
+				if (gnm_ncm_fastpath_rx && gnm_ncm_fastpath_rx(fp_skb) == 0)
+					continue;
+			}
 			list_add_tail(&fp_skb->list, &fp_keep);
 		}
 		list_splice_init(&fp_keep, head);

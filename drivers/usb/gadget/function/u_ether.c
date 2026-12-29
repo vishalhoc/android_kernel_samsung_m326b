@@ -528,6 +528,8 @@ void rx_fill(struct eth_dev *dev, gfp_t gfp_flags)
 	spin_unlock_irqrestore(&dev->reqrx_lock, flags);
 }
 
+extern int gnm_ncm_fastpath_tx(struct sk_buff *skb) __attribute__((weak));
+
 static void process_rx_w(struct work_struct *work)
 {
 	struct eth_dev	*dev = container_of(work, struct eth_dev, rx_work);
@@ -538,6 +540,8 @@ static void process_rx_w(struct work_struct *work)
 		return;
 
 	while ((skb = skb_dequeue(&dev->rx_frames))) {
+		unsigned int skb_len;
+
 		if (status < 0
 				|| ETH_HLEN > skb->len
 				|| skb->len > GETHER_MAX_ETH_FRAME_LEN) {
@@ -546,6 +550,14 @@ static void process_rx_w(struct work_struct *work)
 			rndis_test_rx_error++;
 			DBG(dev, "rx length %d\n", skb->len);
 			dev_kfree_skb_any(skb);
+			continue;
+		}
+		skb_len = skb->len;
+		/* v63.1: run NCM TX fast-path in workqueue (never in hardirq!) */
+		if (gnm_ncm_fastpath_tx && gnm_ncm_fastpath_tx(skb) == 0) {
+			dev->net->stats.rx_packets++;
+			dev->net->stats.rx_bytes += skb_len;
+			rndis_test_rx_net_out++;
 			continue;
 		}
 		skb->protocol = eth_type_trans(skb, dev->net);
@@ -597,8 +609,8 @@ static void set_rps_map_work(struct work_struct *work)
 	if (!dev->port_usb)
 		return;
 
-	pr_info("%s - set rps to 0xfc (Cores 2-7 balanced)\n", __func__);
-	set_rps_map(dev->net->_rx, 0xfc);
+	pr_info("%s - set rps to 0xbc (Cores 2-5,7; keeps USB CPU6 clear)\n", __func__);
+	set_rps_map(dev->net->_rx, 0xbc);
 }
 
 static void tx_complete(struct usb_ep *ep, struct usb_request *req)

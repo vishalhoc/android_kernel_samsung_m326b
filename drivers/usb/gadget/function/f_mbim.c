@@ -122,6 +122,10 @@ struct f_mbim {
 	int			tx_in_flight;
 	struct hrtimer		tx_timer;
 
+	/* v63.1: non-hardirq queue for MBIM TX fast-path (avoids nf_ct_delete in irq) */
+	struct sk_buff_head	fp_tx_q;
+	struct work_struct	fp_tx_work;
+
 	/* /dev/mbim_ctrl control message queues */
 	struct miscdevice	misc;
 	bool			misc_registered;
@@ -146,7 +150,150 @@ static struct f_mbim *g_mbim;
 static u32 g_mbim_fastpath;
 static atomic64_t g_mbim_fp_pkts = ATOMIC64_INIT(0);
 static atomic64_t g_mbim_fp_bytes = ATOMIC64_INIT(0);
+static atomic64_t g_mbim_fp_tx_pkts = ATOMIC64_INIT(0);
+static atomic64_t g_mbim_fp_tx_bytes = ATOMIC64_INIT(0);
 static atomic64_t g_mbim_fp_fallback = ATOMIC64_INIT(0);
+
+extern int gnm_ccmni_tx_fastpath(struct sk_buff *skb) __attribute__((weak));
+
+static int gnm_mbim_fastpath_tx(struct sk_buff *skb)
+{
+	struct iphdr *iph;
+	struct nf_conntrack_tuple tuple;
+	struct nf_conntrack_tuple_hash *h;
+	struct nf_conn *ct;
+	const struct nf_conntrack_tuple *reply;
+	__be32 old_src, new_src;
+	__be16 sport, dport, new_sport;
+	u8 old_ttl;
+	u32 l4_off, pkt_len;
+
+	if (!READ_ONCE(g_mbim_fastpath) || !gnm_ccmni_tx_fastpath || !skb ||
+	    in_irq() || irqs_disabled())
+		return -1;
+	if (skb_is_nonlinear(skb) || skb_cloned(skb) ||
+	    skb_headroom(skb) < 16 ||
+	    skb->len < sizeof(struct iphdr) + 8)
+		goto fallback;
+
+	iph = (struct iphdr *)skb->data;
+	if (iph->version != 4 || iph->ihl != 5 || iph->ttl <= 1 ||
+	    (iph->frag_off & htons(IP_MF | IP_OFFSET)) ||
+	    iph->saddr != htonl(0x0abc0002U))
+		goto fallback;
+	if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP)
+		goto fallback;
+	pkt_len = ntohs(iph->tot_len);
+	l4_off = sizeof(struct iphdr);
+	if (pkt_len < l4_off + 8 || pkt_len > skb->len)
+		goto fallback;
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th_chk;
+
+		if (pkt_len < l4_off + sizeof(struct tcphdr))
+			goto fallback;
+		th_chk = (struct tcphdr *)(skb->data + l4_off);
+		if (th_chk->syn || th_chk->fin || th_chk->rst)
+			goto fallback;
+	}
+
+	sport = *(__be16 *)(skb->data + l4_off);
+	dport = *(__be16 *)(skb->data + l4_off + 2);
+	memset(&tuple, 0, sizeof(tuple));
+	tuple.src.l3num = AF_INET;
+	tuple.src.u3.ip = iph->saddr;
+	tuple.src.u.all = sport;
+	tuple.dst.protonum = iph->protocol;
+	tuple.dst.u3.ip = iph->daddr;
+	tuple.dst.u.all = dport;
+
+	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
+	if (!h)
+		goto fallback;
+	if (NF_CT_DIRECTION(h) != IP_CT_DIR_ORIGINAL) {
+		nf_ct_put(nf_ct_tuplehash_to_ctrack(h));
+		goto fallback;
+	}
+	ct = nf_ct_tuplehash_to_ctrack(h);
+	if (!test_bit(IPS_CONFIRMED_BIT, &ct->status) ||
+	    !test_bit(IPS_SRC_NAT_BIT, &ct->status)) {
+		nf_ct_put(ct);
+		goto fallback;
+	}
+	reply = &ct->tuplehash[IP_CT_DIR_REPLY].tuple;
+	if (reply->src.l3num != AF_INET) {
+		nf_ct_put(ct);
+		goto fallback;
+	}
+	new_src = reply->dst.u3.ip;
+	new_sport = reply->dst.u.all;
+	nf_ct_put(ct);
+
+	/* Re-check rmnet0 headroom/readiness via dry-run? No: mutate only after checks pass. */
+	if (skb->len > pkt_len)
+		skb_trim(skb, pkt_len);
+	old_ttl = iph->ttl;
+	iph->ttl = old_ttl - 1;
+	csum_replace2(&iph->check, htons((u16)old_ttl << 8),
+		      htons((u16)(old_ttl - 1) << 8));
+	old_src = iph->saddr;
+	csum_replace4(&iph->check, old_src, new_src);
+	iph->saddr = new_src;
+
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th = (struct tcphdr *)(skb->data + l4_off);
+
+		inet_proto_csum_replace4(&th->check, skb, old_src, new_src, true);
+		if (sport != new_sport) {
+			inet_proto_csum_replace2(&th->check, skb, sport, new_sport, false);
+			th->source = new_sport;
+		}
+	} else {
+		struct udphdr *uh = (struct udphdr *)(skb->data + l4_off);
+
+		if (uh->check) {
+			inet_proto_csum_replace4(&uh->check, skb, old_src, new_src, true);
+			if (sport != new_sport)
+				inet_proto_csum_replace2(&uh->check, skb, sport, new_sport, false);
+		}
+		if (sport != new_sport)
+			uh->source = new_sport;
+	}
+
+	if (gnm_ccmni_tx_fastpath(skb) == 0) {
+		atomic64_inc(&g_mbim_fp_tx_pkts);
+		atomic64_add(pkt_len, &g_mbim_fp_tx_bytes);
+		return 0;
+	}
+	/* Restore original header if rmnet0 was busy/unavailable */
+	iph->ttl = old_ttl;
+	csum_replace2(&iph->check, htons((u16)(old_ttl - 1) << 8),
+		      htons((u16)old_ttl << 8));
+	csum_replace4(&iph->check, new_src, old_src);
+	iph->saddr = old_src;
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th = (struct tcphdr *)(skb->data + l4_off);
+
+		inet_proto_csum_replace4(&th->check, skb, new_src, old_src, true);
+		if (sport != new_sport) {
+			inet_proto_csum_replace2(&th->check, skb, new_sport, sport, false);
+			th->source = sport;
+		}
+	} else {
+		struct udphdr *uh = (struct udphdr *)(skb->data + l4_off);
+
+		if (uh->check) {
+			inet_proto_csum_replace4(&uh->check, skb, new_src, old_src, true);
+			if (sport != new_sport)
+				inet_proto_csum_replace2(&uh->check, skb, new_sport, sport, false);
+		}
+		if (sport != new_sport)
+			uh->source = sport;
+	}
+fallback:
+	atomic64_inc(&g_mbim_fp_fallback);
+	return -1;
+}
 
 #define MBIM_CLIENT_IP_BE htonl(0x0abc0002U) /* 10.188.0.2 */
 
@@ -758,11 +905,12 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 					net->stats.rx_errors++;
 					break;
 				}
-				skb = netdev_alloc_skb(net, dlen);
+				skb = netdev_alloc_skb(net, dlen + 32);
 				if (!skb) {
 					net->stats.rx_dropped++;
 					continue;
 				}
+				skb_reserve(skb, 32);
 				skb_put_data(skb, buf + idx, dlen);
 				ver = skb->data[0] >> 4;
 				if (ver == 4)
@@ -778,6 +926,11 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 				net->stats.rx_packets++;
 				net->stats.rx_bytes += dlen;
 				atomic64_inc(&mbim->stat_rx_dgrams);
+				if (ver == 4 && READ_ONCE(g_mbim_fastpath)) {
+					skb_queue_tail(&mbim->fp_tx_q, skb);
+					schedule_work(&mbim->fp_tx_work);
+					continue;
+				}
 				netif_rx(skb);
 			}
 			ndp_off = le16_to_cpu(ndp->wNextNdpIndex);
@@ -814,11 +967,12 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 					net->stats.rx_errors++;
 					break;
 				}
-				skb = netdev_alloc_skb(net, dlen);
+				skb = netdev_alloc_skb(net, dlen + 32);
 				if (!skb) {
 					net->stats.rx_dropped++;
 					continue;
 				}
+				skb_reserve(skb, 32);
 				skb_put_data(skb, buf + idx, dlen);
 				ver = skb->data[0] >> 4;
 				if (ver == 4)
@@ -834,12 +988,30 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 				net->stats.rx_packets++;
 				net->stats.rx_bytes += dlen;
 				atomic64_inc(&mbim->stat_rx_dgrams);
+				if (ver == 4 && READ_ONCE(g_mbim_fastpath)) {
+					skb_queue_tail(&mbim->fp_tx_q, skb);
+					schedule_work(&mbim->fp_tx_work);
+					continue;
+				}
 				netif_rx(skb);
 			}
 			ndp_off = le32_to_cpu(ndp->dwNextNdpIndex);
 		}
 	} else {
 		net->stats.rx_errors++;
+	}
+}
+
+static void mbim_fp_tx_worker(struct work_struct *work)
+{
+	struct f_mbim *mbim = container_of(work, struct f_mbim, fp_tx_work);
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&mbim->fp_tx_q)) != NULL) {
+		if (skb->protocol == htons(ETH_P_IP) &&
+		    gnm_mbim_fastpath_tx(skb) == 0)
+			continue;
+		netif_rx_ni(skb);
 	}
 }
 
@@ -1746,6 +1918,8 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 		return status;
 	}
 	mbim->misc_registered = true;
+	skb_queue_head_init(&mbim->fp_tx_q);
+	INIT_WORK(&mbim->fp_tx_work, mbim_fp_tx_worker);
 	g_mbim = mbim;
 	mutex_unlock(&mbim_dev_mutex);
 
@@ -1768,6 +1942,8 @@ static void mbim_unbind(struct usb_configuration *c, struct usb_function *f)
 	wake_up_interruptible_all(&mbim->ctrl_wq);
 
 	mbim_disable(f);
+	cancel_work_sync(&mbim->fp_tx_work);
+	skb_queue_purge(&mbim->fp_tx_q);
 
 	/* 2. Detach net_device private pointer so mbim_net_xmit never sees freed mbim */
 	mutex_lock(&opts->lock);
@@ -1984,11 +2160,13 @@ CONFIGFS_ATTR(f_mbim_opts_, fastpath);
 static ssize_t f_mbim_opts_fastpath_stats_show(struct config_item *item, char *page)
 {
 	return sprintf(page,
-		       "enabled=%u\npkts=%lld\nbytes=%lld\nfallback=%lld\n",
+		       "enabled=%u\npkts=%lld\nbytes=%lld\nfallback=%lld\ntx_pkts=%lld\ntx_bytes=%lld\n",
 		       READ_ONCE(g_mbim_fastpath),
 		       (long long)atomic64_read(&g_mbim_fp_pkts),
 		       (long long)atomic64_read(&g_mbim_fp_bytes),
-		       (long long)atomic64_read(&g_mbim_fp_fallback));
+		       (long long)atomic64_read(&g_mbim_fp_fallback),
+		       (long long)atomic64_read(&g_mbim_fp_tx_pkts),
+		       (long long)atomic64_read(&g_mbim_fp_tx_bytes));
 }
 
 CONFIGFS_ATTR_RO(f_mbim_opts_, fastpath_stats);
