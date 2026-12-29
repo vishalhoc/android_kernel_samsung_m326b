@@ -823,6 +823,8 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 	skb_frag_t *frag;
 	unsigned int frag_cnt = 0, frag_idx = 0, frag_data_len = 0, frag_total_len = 0;
 	char *frag_data_addr;
+	bool is_realtime_pkt;
+	unsigned int eff_max_size;
 
 	if (ip_debug && skb)
 		if ((ip_debug_ratelimit && __ratelimit(&ratelimit3)) ||
@@ -1026,8 +1028,8 @@ static netdev_tx_t eth_start_xmit(struct sk_buff *skb,
 		 * hold queue completely and dispatch across USB in < 0.1ms with 0ms holding jitter.
 		 * High-speed TCP bulk streams batch up to dl_max_pkts_per_xfer for full 350+ Mbps line rate!
 		 */
-		bool is_realtime_pkt = (skb->len < 256);
-		unsigned int eff_max_size = max_size;
+		is_realtime_pkt = (skb->len < 256);
+		eff_max_size = max_size;
 
 		if (dev->tx_req_bufsize && eff_max_size > dev->tx_req_bufsize)
 			eff_max_size = dev->tx_req_bufsize;
