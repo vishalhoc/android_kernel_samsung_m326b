@@ -82,7 +82,19 @@ struct f_ncm {
 	struct hrtimer			task_timer;
 
 	bool				timer_stopping;
+
+	/* Live diagnostics & tunables (matching f_mbim.c) */
+	atomic64_t			stat_tx_ntbs;
+	atomic64_t			stat_tx_dgrams;
+	atomic64_t			stat_rx_ntbs;
+	atomic64_t			stat_rx_dgrams;
 };
+
+static DEFINE_MUTEX(ncm_dev_mutex);
+static struct f_ncm *g_ncm;
+static u32 g_ncm_agg_us = 2000;
+static u32 g_ncm_max_ntb_size = 61440;
+#define NCM_MAX_NDP_CHAIN	16
 
 static inline struct f_ncm *func_to_ncm(struct usb_function *f)
 {
@@ -532,7 +544,7 @@ static inline void ncm_reset_values(struct f_ncm *ncm)
 	ncm->port.header_len = 0;
 
 	ncm->port.fixed_out_len = le32_to_cpu(ntb_parameters.dwNtbOutMaxSize);
-	ncm->port.fixed_in_len = NTB_DEFAULT_IN_SIZE;
+	ncm->port.fixed_in_len = g_ncm_max_ntb_size ? g_ncm_max_ntb_size : NTB_DEFAULT_IN_SIZE;
 }
 
 /*
@@ -987,6 +999,10 @@ static struct sk_buff *package_for_tx(struct f_ncm *ncm)
 	/* Set the final NDP wLength */
 	new_len = opts->ndp_size +
 			(ncm->ndp_dgram_count * dgram_idx_len);
+	if (ncm->ndp_dgram_count > 1) {
+		atomic64_inc(&ncm->stat_tx_ntbs);
+		atomic64_add(ncm->ndp_dgram_count - 1, &ncm->stat_tx_dgrams);
+	}
 	ncm->ndp_dgram_count = 0;
 	/* Increment from start to wLength */
 	ntb_iter = (void *) ncm->skb_tx_ndp->data;
@@ -1024,7 +1040,8 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 	__le16		*ntb_ndp;
 	int		dgram_pad;
 
-	unsigned	max_size = ncm->port.fixed_in_len;
+	unsigned	max_size = min_t(unsigned, ncm->port.fixed_in_len,
+					 g_ncm_max_ntb_size ? g_ncm_max_ntb_size : NTB_DEFAULT_IN_SIZE);
 	const struct ndp_parser_opts *opts = ncm->parser_opts;
 	const int ndp_align = le16_to_cpu(ntb_parameters.wNdpInAlignment);
 	const int div = le16_to_cpu(ntb_parameters.wNdpInDivisor);
@@ -1105,9 +1122,11 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 			/* Note: we skip opts->next_ndp_index */
 		}
 
-		/* Delay the timer. */
-		hrtimer_start(&ncm->task_timer, TX_TIMEOUT_NSECS,
-			      HRTIMER_MODE_REL);
+		/* Delay the timer using live agg_us tunable. */
+		if (g_ncm_agg_us > 0)
+			hrtimer_start(&ncm->task_timer,
+				      ktime_set(0, (u64)g_ncm_agg_us * 1000ULL),
+				      HRTIMER_MODE_REL);
 
 		/* Add the datagram position entries */
 		ntb_ndp = skb_put_zero(ncm->skb_tx_ndp, dgram_idx_len);
@@ -1125,8 +1144,8 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 		/* Add the new data to the skb */
 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
-		if (!skb2 && skb->len < 256) {
-			/* Zero-latency fast path for ACKs, pings, DNS, and game ticks */
+		if (!skb2 && (g_ncm_agg_us == 0 || skb->len < 256)) {
+			/* Zero-latency fast path for agg_us=0, ACKs, pings, DNS, and game ticks */
 			dev_consume_skb_any(skb);
 			skb = NULL;
 			hrtimer_try_to_cancel(&ncm->task_timer);
@@ -1210,7 +1229,7 @@ static int ncm_unwrap_ntb(struct gether *port,
 	unsigned	max_size = le32_to_cpu(ntb_parameters.dwNtbOutMaxSize);
 	const struct ndp_parser_opts *opts = ncm->parser_opts;
 	unsigned	crc_len = ncm->is_crc ? sizeof(uint32_t) : 0;
-	int		dgram_counter;
+	int		dgram_counter, ndp_loop = 0;
 
 	/* dwSignature */
 	if (get_unaligned_le32(tmp) != opts->nth_sign) {
@@ -1323,12 +1342,14 @@ static int ncm_unwrap_ntb(struct gether *port,
 			ndp_len -= 2 * (opts->dgram_item_len * 2);
 
 			dgram_counter++;
+			atomic64_inc(&ncm->stat_rx_dgrams);
 
 			if (index2 == 0 || dg_len2 == 0)
 				break;
 		} while (ndp_len > 2 * (opts->dgram_item_len * 2));
-	} while (ndp_index);
+	} while (ndp_index && ++ndp_loop < NCM_MAX_NDP_CHAIN);
 
+	atomic64_inc(&ncm->stat_rx_ntbs);
 	dev_consume_skb_any(skb);
 
 	VDBG(port->func.config->cdev,
@@ -1528,6 +1549,10 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 	hrtimer_init(&ncm->task_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	ncm->task_timer.function = ncm_tx_timeout;
 
+	mutex_lock(&ncm_dev_mutex);
+	g_ncm = ncm;
+	mutex_unlock(&ncm_dev_mutex);
+
 	DBG(cdev, "CDC Network: %s speed IN/%s OUT/%s NOTIFY/%s\n",
 			gadget_is_superspeed(c->cdev->gadget) ? "super" :
 			gadget_is_dualspeed(c->cdev->gadget) ? "dual" : "full",
@@ -1567,11 +1592,95 @@ USB_ETHERNET_CONFIGFS_ITEM_ATTR_QMULT(ncm);
 /* f_ncm_opts_ifname */
 USB_ETHERNET_CONFIGFS_ITEM_ATTR_IFNAME(ncm);
 
+static ssize_t ncm_opts_agg_us_show(struct config_item *item, char *page)
+{
+	return sprintf(page, "%u\n", g_ncm_agg_us);
+}
+
+static ssize_t ncm_opts_agg_us_store(struct config_item *item,
+				     const char *page, size_t len)
+{
+	u32 val;
+	int ret = kstrtou32(page, 0, &val);
+
+	if (ret)
+		return ret;
+	if (val > 10000)
+		return -EINVAL;
+	g_ncm_agg_us = val;
+	return len;
+}
+
+CONFIGFS_ATTR(ncm_opts_, agg_us);
+
+static ssize_t ncm_opts_max_ntb_size_show(struct config_item *item, char *page)
+{
+	return sprintf(page, "%u\n", g_ncm_max_ntb_size);
+}
+
+static ssize_t ncm_opts_max_ntb_size_store(struct config_item *item,
+					   const char *page, size_t len)
+{
+	u32 val;
+	int ret = kstrtou32(page, 0, &val);
+
+	if (ret)
+		return ret;
+	if (val < USB_CDC_NCM_NTB_MIN_IN_SIZE || val > NTB_DEFAULT_IN_SIZE)
+		return -EINVAL;
+	g_ncm_max_ntb_size = val;
+	mutex_lock(&ncm_dev_mutex);
+	if (g_ncm && g_ncm->port.fixed_in_len > val)
+		g_ncm->port.fixed_in_len = val;
+	mutex_unlock(&ncm_dev_mutex);
+	return len;
+}
+
+CONFIGFS_ATTR(ncm_opts_, max_ntb_size);
+
+static ssize_t ncm_opts_stats_show(struct config_item *item, char *page)
+{
+	struct f_ncm_opts *opts = to_f_ncm_opts(item);
+	unsigned int qm = 0;
+	int ret;
+
+	if (opts->net)
+		qm = gether_get_qmult(opts->net);
+	mutex_lock(&ncm_dev_mutex);
+	if (!g_ncm) {
+		mutex_unlock(&ncm_dev_mutex);
+		return sprintf(page, "bound=0\nagg_us=%u\nmax_ntb_size=%u\nqmult=%u\n",
+			       g_ncm_agg_us, g_ncm_max_ntb_size, qm);
+	}
+	ret = sprintf(page,
+		      "bound=1\nis_open=%d\nis_crc=%d\nfixed_in_len=%u\n"
+		      "fixed_out_len=%u\nmax_ntb_size=%u\nagg_us=%u\nqmult=%u\n"
+		      "tx_ntbs=%lld\ntx_dgrams=%lld\nrx_ntbs=%lld\nrx_dgrams=%lld\n",
+		      g_ncm->is_open ? 1 : 0,
+		      g_ncm->is_crc ? 1 : 0,
+		      g_ncm->port.fixed_in_len,
+		      g_ncm->port.fixed_out_len,
+		      g_ncm_max_ntb_size,
+		      g_ncm_agg_us,
+		      qm,
+		      (long long)atomic64_read(&g_ncm->stat_tx_ntbs),
+		      (long long)atomic64_read(&g_ncm->stat_tx_dgrams),
+		      (long long)atomic64_read(&g_ncm->stat_rx_ntbs),
+		      (long long)atomic64_read(&g_ncm->stat_rx_dgrams));
+	mutex_unlock(&ncm_dev_mutex);
+	return ret;
+}
+
+CONFIGFS_ATTR_RO(ncm_opts_, stats);
+
 static struct configfs_attribute *ncm_attrs[] = {
 	&ncm_opts_attr_dev_addr,
 	&ncm_opts_attr_host_addr,
 	&ncm_opts_attr_qmult,
 	&ncm_opts_attr_ifname,
+	&ncm_opts_attr_agg_us,
+	&ncm_opts_attr_max_ntb_size,
+	&ncm_opts_attr_stats,
 	NULL,
 };
 
@@ -1635,6 +1744,11 @@ static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
 
 	hrtimer_cancel(&ncm->task_timer);
 	tasklet_kill(&ncm->tx_tasklet);
+
+	mutex_lock(&ncm_dev_mutex);
+	if (g_ncm == ncm)
+		g_ncm = NULL;
+	mutex_unlock(&ncm_dev_mutex);
 
 	ncm_string_defs[0].id = 0;
 	usb_free_all_descriptors(f);
