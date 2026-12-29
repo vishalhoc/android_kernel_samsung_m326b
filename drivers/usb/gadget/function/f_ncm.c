@@ -92,7 +92,7 @@ struct f_ncm {
 
 static DEFINE_MUTEX(ncm_dev_mutex);
 static struct f_ncm *g_ncm;
-static u32 g_ncm_agg_us = 2000;
+static u32 g_ncm_agg_us = 500;
 static u32 g_ncm_max_ntb_size = 61440;
 #define NCM_MAX_NDP_CHAIN	16
 
@@ -1052,6 +1052,15 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 		return NULL;
 
 	if (skb) {
+		/* Defense-in-depth: never read past linear skb->data on paged GRO/GSO SKBs */
+		if (skb_is_nonlinear(skb) && skb_linearize(skb))
+			goto err;
+
+		/* Reject single datagrams that cannot fit inside an empty max_size NTB */
+		if (skb->len + (ncm->is_crc ? 4 : 0) + opts->nth_size +
+		    opts->ndp_size + div + rem + ndp_align + (2 * dgram_idx_len) > max_size)
+			goto err;
+
 		/* Add the CRC if required up front */
 		if (ncm->is_crc) {
 			uint32_t	crc;
@@ -1141,7 +1150,9 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 		put_ncm(&ntb_ndp, opts->dgram_item_len, skb->len);
 		ncm->ndp_dgram_count++;
 
-		/* Add the new data to the skb */
+		/* Add the new data to the skb (bounds-checked against tailroom) */
+		if (dgram_pad + skb->len > skb_tailroom(ncm->skb_tx_data))
+			goto err;
 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
 		if (!skb2 && (g_ncm_agg_us == 0 || skb->len < 256)) {

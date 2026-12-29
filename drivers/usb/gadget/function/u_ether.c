@@ -1649,6 +1649,20 @@ struct net_device *gether_connect(struct gether *link)
 		dev->dl_max_pkts_per_xfer = link->dl_max_pkts_per_xfer;
 		dev->dl_max_xfer_size = link->dl_max_transfer_len;
 
+		/*
+		 * Only multi_pkt_xfer (RNDIS) iterates skb_shinfo(skb)->frags in
+		 * eth_start_xmit(). CDC-NCM calls dev->wrap() (ncm_wrap_ntb()),
+		 * which expects linear <= MTU Ethernet frames. Clearing GSO/SG
+		 * here lets validate_xmit_skb() cleanly segment rmnet0 GRO
+		 * super-packets before they hit f_ncm (fixes 0.24-10 Mbps drop
+		 * while keeping rmnet0 GRO=ON for all interfaces!).
+		 */
+		if (!link->multi_pkt_xfer) {
+			dev->net->features &= ~(NETIF_F_GSO | NETIF_F_SG);
+			dev->net->hw_features &= ~(NETIF_F_GSO | NETIF_F_SG);
+			dev->net->vlan_features &= ~(NETIF_F_GSO | NETIF_F_SG);
+		}
+
 		spin_lock(&dev->lock);
 		dev->tx_skb_hold_count = 0;
 		dev->no_tx_req_used = 0;
