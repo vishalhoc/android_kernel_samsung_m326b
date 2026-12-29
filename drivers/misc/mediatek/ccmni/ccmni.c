@@ -1506,6 +1506,7 @@ int ccmni_header(int md_id, int ccmni_idx, struct sk_buff *skb)
 
 
 extern int gnm_mbim_fastpath_rx(struct sk_buff *skb) __attribute__((weak));
+extern int gnm_ncm_fastpath_rx(struct sk_buff *skb) __attribute__((weak));
 
 int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 			bool is_gro)
@@ -1530,16 +1531,19 @@ int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 
 	ccmni = ctlb->ccmni_inst[ccmni_idx];
 
-	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim */
-	if (ccmni_idx == 0 && gnm_mbim_fastpath_rx) {
+	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim / f_ncm */
+	if (ccmni_idx == 0 && (gnm_mbim_fastpath_rx || gnm_ncm_fastpath_rx)) {
 		struct list_head fp_keep;
 		struct sk_buff *fp_skb, *fp_next;
 
 		INIT_LIST_HEAD(&fp_keep);
 		list_for_each_entry_safe(fp_skb, fp_next, head, list) {
 			list_del_init(&fp_skb->list);
-			if (gnm_mbim_fastpath_rx(fp_skb) != 0)
-				list_add_tail(&fp_skb->list, &fp_keep);
+			if (gnm_mbim_fastpath_rx && gnm_mbim_fastpath_rx(fp_skb) == 0)
+				continue;
+			if (gnm_ncm_fastpath_rx && gnm_ncm_fastpath_rx(fp_skb) == 0)
+				continue;
+			list_add_tail(&fp_skb->list, &fp_keep);
 		}
 		list_splice_init(&fp_keep, head);
 		if (list_empty(head))
@@ -1631,9 +1635,10 @@ static int ccmni_rx_callback(int md_id, int ccmni_idx, struct sk_buff *skb,
 	//skb->ip_summed = CHECKSUM_NONE;
 	skb_len = skb->len;
 
-	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim */
-	if (ccmni_idx == 0 && pkt_type == 0x40 && gnm_mbim_fastpath_rx &&
-	    gnm_mbim_fastpath_rx(skb) == 0) {
+	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim / f_ncm */
+	if (ccmni_idx == 0 && pkt_type == 0x40 &&
+	    ((gnm_mbim_fastpath_rx && gnm_mbim_fastpath_rx(skb) == 0) ||
+	     (gnm_ncm_fastpath_rx && gnm_ncm_fastpath_rx(skb) == 0))) {
 		dev->stats.rx_packets++;
 		dev->stats.rx_bytes += skb_len;
 		return 0;

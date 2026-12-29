@@ -21,6 +21,15 @@
 #include <linux/device.h>
 #include <linux/etherdevice.h>
 #include <linux/crc32.h>
+#include <linux/tcp.h>
+#include <linux/udp.h>
+#include <net/ip.h>
+#include <net/checksum.h>
+#include <net/arp.h>
+#include <net/neighbour.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_core.h>
+#include <net/netfilter/nf_conntrack_zones.h>
 
 #include <linux/usb/cdc.h>
 
@@ -91,9 +100,13 @@ struct f_ncm {
 };
 
 static DEFINE_MUTEX(ncm_dev_mutex);
-static struct f_ncm *g_ncm;
+static struct f_ncm __rcu *g_ncm;
 static u32 g_ncm_agg_us = 500;
 static u32 g_ncm_max_ntb_size = 61440;
+static u32 g_ncm_fastpath;
+static atomic64_t g_ncm_fp_pkts = ATOMIC64_INIT(0);
+static atomic64_t g_ncm_fp_bytes = ATOMIC64_INIT(0);
+static atomic64_t g_ncm_fp_fallback = ATOMIC64_INIT(0);
 #define NCM_MAX_NDP_CHAIN	16
 
 static inline struct f_ncm *func_to_ncm(struct usb_function *f)
@@ -905,7 +918,7 @@ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 		if (ncm->port.in_ep->enabled) {
 			DBG(cdev, "reset ncm\n");
 			ncm->timer_stopping = true;
-			ncm->netdev = NULL;
+			WRITE_ONCE(ncm->netdev, NULL);
 			gether_disconnect(&ncm->port);
 			ncm_reset_values(ncm);
 		}
@@ -941,7 +954,7 @@ static int ncm_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
 			net = gether_connect(&ncm->port);
 			if (IS_ERR(net))
 				return PTR_ERR(net);
-			ncm->netdev = net;
+			WRITE_ONCE(ncm->netdev, net);
 			ncm->timer_stopping = false;
 		}
 
@@ -1381,7 +1394,7 @@ static void ncm_disable(struct usb_function *f)
 
 	if (ncm->port.in_ep->enabled) {
 		ncm->timer_stopping = true;
-		ncm->netdev = NULL;
+		WRITE_ONCE(ncm->netdev, NULL);
 		gether_disconnect(&ncm->port);
 	}
 
@@ -1438,6 +1451,166 @@ static void ncm_close(struct gether *geth)
 /*-------------------------------------------------------------------------*/
 
 /* ethernet function driver setup/binding */
+
+/*
+ * Optional default-OFF raw-IP-to-Ethernet fast-path called directly from
+ * MediaTek ccmni_rx_callback()/ccmni_rx_list_push() for rmnet0 (ccmni_idx==0).
+ * Dynamically resolves any attached eth0 client IP + MAC via __ipv4_neigh_lookup_noref().
+ * Only accelerates confirmed IPv4 SNAT TCP/UDP data replies (SYN/FIN/RST fall back).
+ */
+int gnm_ncm_fastpath_rx(struct sk_buff *skb)
+{
+	struct f_ncm *ncm;
+	struct net_device *net;
+	struct iphdr *iph;
+	struct nf_conntrack_tuple tuple;
+	struct nf_conntrack_tuple_hash *h;
+	struct nf_conn *ct;
+	const struct nf_conntrack_tuple *orig;
+	struct neighbour *n;
+	struct ethhdr *eth;
+	u8 h_dest[ETH_ALEN];
+	__be32 old_dst, new_dst;
+	__be16 sport, dport, new_dport;
+	u8 old_ttl;
+	u32 l4_off, pkt_len;
+	netdev_tx_t rc;
+
+	if (!READ_ONCE(g_ncm_fastpath) || !skb || in_irq())
+		return -1;
+
+	rcu_read_lock_bh();
+	ncm = rcu_dereference(g_ncm);
+	if (!ncm || READ_ONCE(ncm->timer_stopping) || !READ_ONCE(ncm->is_open))
+		goto fallback_unlock;
+	net = READ_ONCE(ncm->netdev);
+	if (!net || !netif_running(net) || !netif_carrier_ok(net) ||
+	    netif_queue_stopped(net))
+		goto fallback_unlock;
+
+	if (skb_is_nonlinear(skb) || skb_cloned(skb) ||
+	    skb_headroom(skb) < ETH_HLEN ||
+	    skb->len < sizeof(struct iphdr) + 8)
+		goto fallback_unlock;
+
+	iph = (struct iphdr *)skb->data;
+	if (iph->version != 4 || iph->ihl != 5 || iph->ttl <= 1 ||
+	    (iph->frag_off & htons(IP_MF | IP_OFFSET)))
+		goto fallback_unlock;
+	if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP)
+		goto fallback_unlock;
+	pkt_len = ntohs(iph->tot_len);
+	l4_off = sizeof(struct iphdr);
+	if (pkt_len < l4_off + 8 || pkt_len > skb->len)
+		goto fallback_unlock;
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th_chk;
+
+		if (pkt_len < l4_off + sizeof(struct tcphdr))
+			goto fallback_unlock;
+		th_chk = (struct tcphdr *)(skb->data + l4_off);
+		if (th_chk->syn || th_chk->fin || th_chk->rst)
+			goto fallback_unlock;
+	}
+
+	sport = *(__be16 *)(skb->data + l4_off);
+	dport = *(__be16 *)(skb->data + l4_off + 2);
+	memset(&tuple, 0, sizeof(tuple));
+	tuple.src.l3num = AF_INET;
+	tuple.src.u3.ip = iph->saddr;
+	tuple.src.u.all = sport;
+	tuple.dst.protonum = iph->protocol;
+	tuple.dst.u3.ip = iph->daddr;
+	tuple.dst.u.all = dport;
+
+	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
+	if (!h)
+		goto fallback_unlock;
+	if (NF_CT_DIRECTION(h) != IP_CT_DIR_REPLY) {
+		nf_ct_put(nf_ct_tuplehash_to_ctrack(h));
+		goto fallback_unlock;
+	}
+	ct = nf_ct_tuplehash_to_ctrack(h);
+	if (!test_bit(IPS_CONFIRMED_BIT, &ct->status) ||
+	    !test_bit(IPS_SRC_NAT_BIT, &ct->status)) {
+		nf_ct_put(ct);
+		goto fallback_unlock;
+	}
+	orig = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+	if (orig->src.l3num != AF_INET) {
+		nf_ct_put(ct);
+		goto fallback_unlock;
+	}
+	new_dst = orig->src.u3.ip;
+	new_dport = orig->src.u.all;
+	nf_ct_put(ct);
+
+	/* Dynamic eth0 ARP check: proves client is on NCM and grabs live host MAC */
+	n = __ipv4_neigh_lookup_noref(net, (__force u32)new_dst);
+	if (!n || !(n->nud_state & NUD_VALID))
+		goto fallback_unlock;
+	neigh_ha_snapshot(h_dest, n, net);
+	if (!is_valid_ether_addr(h_dest))
+		goto fallback_unlock;
+
+	if (skb->len > pkt_len)
+		skb_trim(skb, pkt_len);
+
+	old_ttl = iph->ttl;
+	iph->ttl = old_ttl - 1;
+	csum_replace2(&iph->check, htons((u16)old_ttl << 8),
+		      htons((u16)(old_ttl - 1) << 8));
+	old_dst = iph->daddr;
+	csum_replace4(&iph->check, old_dst, new_dst);
+	iph->daddr = new_dst;
+
+	if (iph->protocol == IPPROTO_TCP) {
+		struct tcphdr *th = (struct tcphdr *)(skb->data + l4_off);
+
+		inet_proto_csum_replace4(&th->check, skb, old_dst, new_dst, true);
+		if (dport != new_dport) {
+			inet_proto_csum_replace2(&th->check, skb, dport, new_dport, false);
+			th->dest = new_dport;
+		}
+	} else {
+		struct udphdr *uh = (struct udphdr *)(skb->data + l4_off);
+
+		if (uh->check) {
+			inet_proto_csum_replace4(&uh->check, skb, old_dst, new_dst, true);
+			if (dport != new_dport)
+				inet_proto_csum_replace2(&uh->check, skb, dport, new_dport, false);
+		}
+		if (dport != new_dport)
+			uh->dest = new_dport;
+	}
+
+	eth = (struct ethhdr *)skb_push(skb, ETH_HLEN);
+	ether_addr_copy(eth->h_dest, h_dest);
+	ether_addr_copy(eth->h_source, net->dev_addr);
+	eth->h_proto = htons(ETH_P_IP);
+	skb_reset_mac_header(skb);
+	skb->dev = net;
+	skb->protocol = htons(ETH_P_IP);
+	skb->pkt_type = PACKET_HOST;
+
+	rc = net->netdev_ops->ndo_start_xmit(skb, net);
+	rcu_read_unlock_bh();
+
+	if (unlikely(rc != NETDEV_TX_OK)) {
+		net->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		atomic64_inc(&g_ncm_fp_fallback);
+		return 0;
+	}
+	atomic64_inc(&g_ncm_fp_pkts);
+	atomic64_add(pkt_len, &g_ncm_fp_bytes);
+	return 0;
+
+fallback_unlock:
+	rcu_read_unlock_bh();
+	atomic64_inc(&g_ncm_fp_fallback);
+	return -1;
+}
 
 static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 {
@@ -1561,7 +1734,7 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 	ncm->task_timer.function = ncm_tx_timeout;
 
 	mutex_lock(&ncm_dev_mutex);
-	g_ncm = ncm;
+	rcu_assign_pointer(g_ncm, ncm);
 	mutex_unlock(&ncm_dev_mutex);
 
 	DBG(cdev, "CDC Network: %s speed IN/%s OUT/%s NOTIFY/%s\n",
@@ -1684,6 +1857,38 @@ static ssize_t ncm_opts_stats_show(struct config_item *item, char *page)
 
 CONFIGFS_ATTR_RO(ncm_opts_, stats);
 
+static ssize_t ncm_opts_fastpath_show(struct config_item *item, char *page)
+{
+	return sprintf(page, "%u\n", READ_ONCE(g_ncm_fastpath));
+}
+
+static ssize_t ncm_opts_fastpath_store(struct config_item *item,
+				       const char *page, size_t len)
+{
+	u32 val;
+	int ret = kstrtou32(page, 0, &val);
+
+	if (ret)
+		return ret;
+	if (val > 1)
+		return -EINVAL;
+	WRITE_ONCE(g_ncm_fastpath, val);
+	return len;
+}
+
+CONFIGFS_ATTR(ncm_opts_, fastpath);
+
+static ssize_t ncm_opts_fastpath_stats_show(struct config_item *item, char *page)
+{
+	return sprintf(page, "enabled=%u\npkts=%lld\nbytes=%lld\nfallback=%lld\n",
+		       READ_ONCE(g_ncm_fastpath),
+		       (long long)atomic64_read(&g_ncm_fp_pkts),
+		       (long long)atomic64_read(&g_ncm_fp_bytes),
+		       (long long)atomic64_read(&g_ncm_fp_fallback));
+}
+
+CONFIGFS_ATTR_RO(ncm_opts_, fastpath_stats);
+
 static struct configfs_attribute *ncm_attrs[] = {
 	&ncm_opts_attr_dev_addr,
 	&ncm_opts_attr_host_addr,
@@ -1692,6 +1897,8 @@ static struct configfs_attribute *ncm_attrs[] = {
 	&ncm_opts_attr_agg_us,
 	&ncm_opts_attr_max_ntb_size,
 	&ncm_opts_attr_stats,
+	&ncm_opts_attr_fastpath,
+	&ncm_opts_attr_fastpath_stats,
 	NULL,
 };
 
@@ -1757,9 +1964,10 @@ static void ncm_unbind(struct usb_configuration *c, struct usb_function *f)
 	tasklet_kill(&ncm->tx_tasklet);
 
 	mutex_lock(&ncm_dev_mutex);
-	if (g_ncm == ncm)
-		g_ncm = NULL;
+	if (rcu_dereference_protected(g_ncm, lockdep_is_held(&ncm_dev_mutex)) == ncm)
+		rcu_assign_pointer(g_ncm, NULL);
 	mutex_unlock(&ncm_dev_mutex);
+	synchronize_rcu();
 
 	ncm_string_defs[0].id = 0;
 	usb_free_all_descriptors(f);
