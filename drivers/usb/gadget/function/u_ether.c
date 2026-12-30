@@ -1832,12 +1832,15 @@ EXPORT_SYMBOL_GPL(gether_disconnect);
 
 static int __init gether_init(void)
 {
-	uether_wq  = create_singlethread_workqueue("uether");
+	/* v67: ordered HIGHPRI workqueues preserve strict FIFO packet ordering while
+	 * keeping real-time/music/streaming packets off normal-priority queues.
+	 */
+	uether_wq = alloc_ordered_workqueue("uether", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!uether_wq) {
 		pr_info("%s: create workqueue fail: uether\n", __func__);
 		return -ENOMEM;
 	}
-	uether_wq1  = create_singlethread_workqueue("uether_rx1");
+	uether_wq1 = alloc_ordered_workqueue("uether_rx1", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	if (!uether_wq1) {
 		destroy_workqueue(uether_wq);
 		pr_info("%s: create workqueue fail: uether_rx1\n", __func__);

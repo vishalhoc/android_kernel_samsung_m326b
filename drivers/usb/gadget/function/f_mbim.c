@@ -125,6 +125,8 @@ struct f_mbim {
 	/* v63.1: non-hardirq queue for MBIM TX fast-path (avoids nf_ct_delete in irq) */
 	struct sk_buff_head	fp_tx_q;
 	struct work_struct	fp_tx_work;
+	/* v67: dedicated ordered HIGHPRI workqueue (strict FIFO, low jitter) */
+	struct workqueue_struct	*fp_wq;
 
 	/* /dev/mbim_ctrl control message queues */
 	struct miscdevice	misc;
@@ -926,10 +928,12 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 				net->stats.rx_packets++;
 				net->stats.rx_bytes += dlen;
 				atomic64_inc(&mbim->stat_rx_dgrams);
-				if (ver == 4 && READ_ONCE(g_mbim_fastpath) &&
-				    skb_queue_len(&mbim->fp_tx_q) < 2048) {
+				if (READ_ONCE(g_mbim_fastpath) &&
+				    (ver == 4 || !skb_queue_empty(&mbim->fp_tx_q)) &&
+				    mbim->fp_wq &&
+				    skb_queue_len(&mbim->fp_tx_q) < 4096) {
 					skb_queue_tail(&mbim->fp_tx_q, skb);
-					schedule_work(&mbim->fp_tx_work);
+					queue_work(mbim->fp_wq, &mbim->fp_tx_work);
 					continue;
 				}
 				netif_rx(skb);
@@ -989,10 +993,12 @@ static void mbim_parse_ntb(struct f_mbim *mbim, const u8 *buf, u32 len)
 				net->stats.rx_packets++;
 				net->stats.rx_bytes += dlen;
 				atomic64_inc(&mbim->stat_rx_dgrams);
-				if (ver == 4 && READ_ONCE(g_mbim_fastpath) &&
-				    skb_queue_len(&mbim->fp_tx_q) < 2048) {
+				if (READ_ONCE(g_mbim_fastpath) &&
+				    (ver == 4 || !skb_queue_empty(&mbim->fp_tx_q)) &&
+				    mbim->fp_wq &&
+				    skb_queue_len(&mbim->fp_tx_q) < 4096) {
 					skb_queue_tail(&mbim->fp_tx_q, skb);
-					schedule_work(&mbim->fp_tx_work);
+					queue_work(mbim->fp_wq, &mbim->fp_tx_work);
 					continue;
 				}
 				netif_rx(skb);
@@ -1013,7 +1019,12 @@ static void mbim_fp_tx_worker(struct work_struct *work)
 		if (skb->protocol == htons(ETH_P_IP) &&
 		    gnm_mbim_fastpath_tx(skb) == 0)
 			continue;
-		netif_rx_ni(skb);
+		/* v67.1: deliver synchronously on ordered HIGHPRI worker so
+		 * cross-CPU softnet_data backlogs never reorder music/RT packets.
+		 */
+		local_bh_disable();
+		netif_receive_skb(skb);
+		local_bh_enable();
 	}
 }
 
@@ -1199,6 +1210,52 @@ static void mbim_tx_complete(struct usb_ep *ep, struct usb_request *req)
 		mbim_tx_submit(mbim, flush_req, flush_len);
 }
 
+/* v67: classify real-time / music broadcast / streaming / VoIP / gaming raw-IP packets */
+static inline bool mbim_is_dscp_rt(u8 dscp)
+{
+	return dscp == 46 || dscp == 44 || dscp == 40 || dscp == 48 ||
+	       dscp == 32 || dscp == 34 || dscp == 36 || dscp == 38;
+}
+
+static bool mbim_is_realtime_skb(const struct sk_buff *skb)
+{
+	u8 ver;
+
+	if (!skb || skb->len < 256)
+		return true;
+	ver = skb->data[0] >> 4;
+	if (ver == 4 && skb->len >= sizeof(struct iphdr)) {
+		const struct iphdr *iph = (const struct iphdr *)skb->data;
+
+		if (iph->ihl < 5)
+			return false;
+		if (mbim_is_dscp_rt(iph->tos >> 2))
+			return true;
+		if (iph->protocol == IPPROTO_ICMP)
+			return true;
+		if (iph->protocol == IPPROTO_UDP && skb->len <= 512)
+			return true;
+		if (iph->protocol == IPPROTO_TCP &&
+		    skb->len >= (iph->ihl << 2) + sizeof(struct tcphdr)) {
+			const struct tcphdr *th = (const struct tcphdr *)(skb->data + (iph->ihl << 2));
+
+			if (th->syn || th->fin || th->rst)
+				return true;
+		}
+	} else if (ver == 6 && skb->len >= sizeof(struct ipv6hdr)) {
+		const struct ipv6hdr *ip6 = (const struct ipv6hdr *)skb->data;
+		u8 tc = (u8)((ip6->priority << 4) | (ip6->flow_lbl[0] >> 4));
+
+		if (mbim_is_dscp_rt(tc >> 2))
+			return true;
+		if (ip6->nexthdr == IPPROTO_ICMPV6)
+			return true;
+		if (ip6->nexthdr == IPPROTO_UDP && skb->len <= 512)
+			return true;
+	}
+	return false;
+}
+
 static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 {
 	struct f_mbim **priv = netdev_priv(net);
@@ -1208,6 +1265,7 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 	u32 data_start, put_off, max_ntb, agg_us;
 	u16 max_dgrams;
 	unsigned long flags;
+	bool is_rt;
 
 	if (!mbim || !mbim->data_active || mbim->closing || !mbim->in_ep || !mbim->in_ep->enabled) {
 		net->stats.tx_dropped++;
@@ -1222,6 +1280,7 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
+	is_rt = mbim_is_realtime_skb(skb);
 
 	spin_lock_irqsave(&mbim->io_lock, flags);
 	/* Flush current NTB if this datagram won't fit or reached max datagrams */
@@ -1258,8 +1317,10 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 
 	agg_us = mbim->agg_us;
 	if (!flush_req) {
-		/* Zero-latency fast path: flush immediately when idle or agg disabled */
-		if (mbim->tx_in_flight == 0 || agg_us == 0 ||
+		/* v67: Zero-latency FIFO flush for idle pipe, agg=0, music/broadcast/DSCP-RT,
+		 * small UDP/RTP/VoIP, ICMP, TCP control, or full NTB.
+		 */
+		if (mbim->tx_in_flight == 0 || agg_us == 0 || is_rt ||
 		    mbim->tx_cur_count >= max_dgrams ||
 		    ALIGN(mbim->tx_cur_data_end, 4) + MBIM_DEFAULT_MTU > max_ntb) {
 			hrtimer_try_to_cancel(&mbim->tx_timer);
@@ -1268,6 +1329,10 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 			hrtimer_start(&mbim->tx_timer, ns_to_ktime((u64)agg_us * 1000ULL),
 				      HRTIMER_MODE_REL);
 		}
+	} else if (is_rt && mbim->tx_cur_count == 1) {
+		hrtimer_start(&mbim->tx_timer,
+			      ns_to_ktime((u64)min_t(u32, agg_us, 100) * 1000ULL),
+			      HRTIMER_MODE_REL);
 	}
 	if (list_empty(&mbim->tx_reqs) && !mbim->tx_cur)
 		netif_stop_queue(net);
@@ -1922,6 +1987,7 @@ static int mbim_bind(struct usb_configuration *c, struct usb_function *f)
 	mbim->misc_registered = true;
 	skb_queue_head_init(&mbim->fp_tx_q);
 	INIT_WORK(&mbim->fp_tx_work, mbim_fp_tx_worker);
+	mbim->fp_wq = alloc_ordered_workqueue("mbim_fp_tx", WQ_HIGHPRI | WQ_MEM_RECLAIM);
 	rcu_assign_pointer(g_mbim, mbim);
 	mutex_unlock(&mbim_dev_mutex);
 
@@ -1951,6 +2017,10 @@ static void mbim_unbind(struct usb_configuration *c, struct usb_function *f)
 
 	mbim_disable(f);
 	cancel_work_sync(&mbim->fp_tx_work);
+	if (mbim->fp_wq) {
+		destroy_workqueue(mbim->fp_wq);
+		mbim->fp_wq = NULL;
+	}
 	skb_queue_purge(&mbim->fp_tx_q);
 
 	/* 2. Detach net_device private pointer so mbim_net_xmit never sees freed mbim */

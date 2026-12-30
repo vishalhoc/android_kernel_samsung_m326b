@@ -1190,6 +1190,57 @@ static struct sk_buff *package_for_tx(struct f_ncm *ncm)
 	return skb2;
 }
 
+/* v67: classify real-time / music broadcast / streaming / VoIP / gaming packets
+ * so NCM flushes immediately in strict FIFO order without aggregation jitter.
+ */
+static inline bool gnm_is_dscp_rt(u8 dscp)
+{
+	return dscp == 46 || dscp == 44 || dscp == 40 || dscp == 48 ||
+	       dscp == 32 || dscp == 34 || dscp == 36 || dscp == 38;
+}
+
+static bool ncm_is_realtime_skb(const struct sk_buff *skb)
+{
+	const struct ethhdr *eth;
+
+	if (!skb || skb->len < 256)
+		return true;
+	if (skb->len < ETH_HLEN + sizeof(struct iphdr))
+		return false;
+	eth = (const struct ethhdr *)skb->data;
+	if (eth->h_proto == htons(ETH_P_IP)) {
+		const struct iphdr *iph = (const struct iphdr *)(skb->data + ETH_HLEN);
+
+		if (iph->version != 4 || iph->ihl < 5)
+			return false;
+		if (gnm_is_dscp_rt(iph->tos >> 2))
+			return true;
+		if (iph->protocol == IPPROTO_ICMP)
+			return true;
+		if (iph->protocol == IPPROTO_UDP && skb->len <= ETH_HLEN + 512)
+			return true;
+		if (iph->protocol == IPPROTO_TCP &&
+		    skb->len >= ETH_HLEN + (iph->ihl << 2) + sizeof(struct tcphdr)) {
+			const struct tcphdr *th = (const struct tcphdr *)((const u8 *)iph + (iph->ihl << 2));
+
+			if (th->syn || th->fin || th->rst)
+				return true;
+		}
+	} else if (eth->h_proto == htons(ETH_P_IPV6) &&
+		   skb->len >= ETH_HLEN + sizeof(struct ipv6hdr)) {
+		const struct ipv6hdr *ip6 = (const struct ipv6hdr *)(skb->data + ETH_HLEN);
+		u8 tc = (u8)((ip6->priority << 4) | (ip6->flow_lbl[0] >> 4));
+
+		if (gnm_is_dscp_rt(tc >> 2))
+			return true;
+		if (ip6->nexthdr == IPPROTO_ICMPV6)
+			return true;
+		if (ip6->nexthdr == IPPROTO_UDP && skb->len <= ETH_HLEN + 512)
+			return true;
+	}
+	return false;
+}
+
 static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 				    struct sk_buff *skb)
 {
@@ -1200,6 +1251,7 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 	__le16		*ntb_ndp;
 	int		dgram_pad;
 	bool		small_fallback = false;
+	bool		is_rt = false;
 
 	unsigned	max_size = min_t(unsigned, ncm->port.fixed_in_len,
 					 g_ncm_max_ntb_size ? g_ncm_max_ntb_size : NTB_DEFAULT_IN_SIZE);
@@ -1216,6 +1268,8 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 		/* Defense-in-depth: never read past linear skb->data on paged GRO/GSO SKBs */
 		if (skb_is_nonlinear(skb) && skb_linearize(skb))
 			goto err;
+
+		is_rt = ncm_is_realtime_skb(skb);
 
 		/* Reject single datagrams that cannot fit inside an empty max_size NTB */
 		if (skb->len + (ncm->is_crc ? 4 : 0) + opts->nth_size +
@@ -1334,14 +1388,16 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 			goto err;
 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
-		if (!skb2 && (g_ncm_agg_us == 0 || skb->len < 256 || small_fallback)) {
-			/* Zero-latency fast path for agg_us=0, ACKs, pings, DNS, and game ticks */
+		if (!skb2 && (g_ncm_agg_us == 0 || is_rt || small_fallback)) {
+			/* v67: Zero-latency FIFO flush for agg_us=0, music/broadcast/DSCP-RT,
+			 * small UDP/RTP/VoIP, ACKs, pings, DNS, and game ticks
+			 */
 			dev_consume_skb_any(skb);
 			skb = NULL;
 			hrtimer_try_to_cancel(&ncm->task_timer);
 			skb2 = package_for_tx(ncm);
 		} else {
-			if (small_fallback)
+			if (small_fallback || is_rt)
 				tasklet_schedule(&ncm->tx_tasklet);
 			dev_consume_skb_any(skb);
 			skb = NULL;
