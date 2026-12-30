@@ -646,9 +646,7 @@ void xt_compat_match_from_user(struct xt_entry_match *m, void **dstptr,
 		match->compat_from_user(m->data, cm->data);
 	else
 		memcpy(m->data, cm->data, msize - sizeof(*cm));
-	pad = XT_ALIGN(match->matchsize) - match->matchsize;
-	if (pad > 0)
-		memset(m->data + match->matchsize, 0, pad);
+	/* CVE-2021-22555: buffer is zero-initialized by kvzalloc in xt_alloc_table_info() */
 
 	msize += off;
 	m->u.user.match_size = msize;
@@ -1001,9 +999,7 @@ void xt_compat_target_from_user(struct xt_entry_target *t, void **dstptr,
 		target->compat_from_user(t->data, ct->data);
 	else
 		memcpy(t->data, ct->data, tsize - sizeof(*ct));
-	pad = XT_ALIGN(target->targetsize) - target->targetsize;
-	if (pad > 0)
-		memset(t->data + target->targetsize, 0, pad);
+	/* CVE-2021-22555: buffer is zero-initialized by kvzalloc in xt_alloc_table_info() */
 
 	tsize += off;
 	t->u.user.target_size = tsize;
@@ -1054,11 +1050,9 @@ struct xt_table_info *xt_alloc_table_info(unsigned int size)
 	if ((size >> PAGE_SHIFT) + 2 > totalram_pages)
 		return NULL;
 
-	info = kvmalloc(sz, GFP_KERNEL_ACCOUNT);
+	info = kvzalloc(sz, GFP_KERNEL_ACCOUNT);
 	if (!info)
 		return NULL;
-
-	memset(info, 0, sizeof(*info));
 	info->size = size;
 	return info;
 }

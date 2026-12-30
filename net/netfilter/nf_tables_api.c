@@ -3976,8 +3976,10 @@ static int nft_add_set_elem(struct nft_ctx *ctx, struct nft_set *set,
 		if (err < 0)
 			goto err2;
 
+		/* CVE-2022-34918: validate both type and length against set */
 		err = -EINVAL;
-		if (set->dtype != NFT_DATA_VERDICT && d2.len != set->dlen)
+		if ((set->dtype == NFT_DATA_VERDICT ? NFT_DATA_VERDICT : NFT_DATA_VALUE) != d2.type ||
+		    d2.len != set->dlen)
 			goto err3;
 
 		dreg = nft_type_to_reg(set->dtype);
