@@ -1213,3 +1213,22 @@ fail:
 
 module_init(string_selftest_init);
 #endif	/* CONFIG_STRING_SELFTEST */
+
+/* v72: LLVM/Clang 12+ libcall helpers (upstream stpcpy + short-wchar wcslen) */
+char *stpcpy(char *dest, const char *src)
+{
+	while ((*dest++ = *src++) != '\0')
+		;
+	return --dest;
+}
+EXPORT_SYMBOL(stpcpy);
+
+size_t wcslen(const u16 *s)
+{
+	const u16 *sc;
+
+	for (sc = s; *sc != 0; ++sc)
+		;
+	return sc - s;
+}
+EXPORT_SYMBOL(wcslen);
