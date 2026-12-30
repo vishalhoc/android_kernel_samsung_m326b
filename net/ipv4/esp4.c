@@ -283,6 +283,9 @@ int esp_output_head(struct xfrm_state *x, struct sk_buff *skb, struct esp_info *
 			esp->inplace = false;
 
 			allocsize = ALIGN(tailen, L1_CACHE_BYTES);
+			/* CVE-2022-27666 (ESP_SKB_FRAG_MAXSIZE): avoid page frag overflow on large ESP trailer */
+			if (unlikely(allocsize > (PAGE_SIZE << get_order(32768))))
+				goto cow;
 
 			spin_lock_bh(&x->lock);
 
