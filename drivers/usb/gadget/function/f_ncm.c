@@ -101,8 +101,10 @@ struct f_ncm {
 
 static DEFINE_MUTEX(ncm_dev_mutex);
 static struct f_ncm __rcu *g_ncm;
-static u32 g_ncm_agg_us = 500;
+static u32 g_ncm_agg_us = 300;	/* v68: 300us cuts burst hold timing */
 static u32 g_ncm_max_ntb_size = 61440;
+#define NCM_BURST_CAP_DGRAMS	16	/* v68: smooth NTB burst cap (16 dgrams / 24KB) */
+#define NCM_BURST_CAP_BYTES	24576
 static u32 g_ncm_fastpath;
 static atomic64_t g_ncm_fp_pkts = ATOMIC64_INIT(0);
 static atomic64_t g_ncm_fp_bytes = ATOMIC64_INIT(0);
@@ -111,6 +113,19 @@ static atomic64_t g_ncm_fp_tx_bytes = ATOMIC64_INIT(0);
 static atomic64_t g_ncm_fp_fallback = ATOMIC64_INIT(0);
 
 extern int gnm_ccmni_tx_fastpath(struct sk_buff *skb) __attribute__((weak));
+
+/* v68: refresh conntrack timeout on fast-path packets so active WebSockets,
+ * persistent TCP APIs, and UDP/QUIC/audio streams are never killed by expiry.
+ */
+static inline void gnm_ncm_ct_keepalive(struct nf_conn *ct,
+					struct sk_buff *skb, u8 proto)
+{
+	unsigned long extra = (proto == IPPROTO_TCP) ?
+			      (86400UL * HZ) : (600UL * HZ);
+
+	if ((long)(ct->timeout - nfct_time_stamp) < (long)(extra >> 1))
+		nf_ct_refresh(ct, skb, extra);
+}
 
 int gnm_ncm_fastpath_tx(struct sk_buff *skb)
 {
@@ -185,6 +200,7 @@ int gnm_ncm_fastpath_tx(struct sk_buff *skb)
 	}
 	new_src = reply->dst.u3.ip;
 	new_sport = reply->dst.u.all;
+	gnm_ncm_ct_keepalive(ct, skb, iph->protocol);
 	nf_ct_put(ct);
 
 	skb_pull(skb, ETH_HLEN);
@@ -1388,9 +1404,11 @@ static struct sk_buff *ncm_wrap_ntb(struct gether *port,
 			goto err;
 		skb_put_zero(ncm->skb_tx_data, dgram_pad);
 		skb_put_data(ncm->skb_tx_data, skb->data, skb->len);
-		if (!skb2 && (g_ncm_agg_us == 0 || is_rt || small_fallback)) {
-			/* v67: Zero-latency FIFO flush for agg_us=0, music/broadcast/DSCP-RT,
-			 * small UDP/RTP/VoIP, ACKs, pings, DNS, and game ticks
+		if (!skb2 && (g_ncm_agg_us == 0 || is_rt || small_fallback ||
+			      (ncm->ndp_dgram_count - 1) >= NCM_BURST_CAP_DGRAMS ||
+			      ncm->skb_tx_data->len >= NCM_BURST_CAP_BYTES)) {
+			/* v67/v68: Zero-latency FIFO flush for agg_us=0, music/broadcast/DSCP-RT,
+			 * small UDP/RTP/VoIP, ACKs, pings, DNS, game ticks, OR 16-dgram/24KB burst cap.
 			 */
 			dev_consume_skb_any(skb);
 			skb = NULL;
@@ -1781,6 +1799,7 @@ int gnm_ncm_fastpath_rx(struct sk_buff *skb)
 	}
 	new_dst = orig->src.u3.ip;
 	new_dport = orig->src.u.all;
+	gnm_ncm_ct_keepalive(ct, skb, iph->protocol);
 	nf_ct_put(ct);
 
 	/* Dynamic eth0 ARP check: proves client is on NCM and grabs live host MAC */

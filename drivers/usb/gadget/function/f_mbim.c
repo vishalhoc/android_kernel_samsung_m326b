@@ -56,8 +56,10 @@
 #define MBIM_NTB_MIN_SIZE	2048
 #define MBIM_DEFAULT_MTU	1500
 #define MBIM_MAX_DGRAMS		48
-#define MBIM_QDEPTH		32
-#define MBIM_DEFAULT_AGG_US	2000
+#define MBIM_QDEPTH		64	/* v68: 64 (< mtu3 MAX_GPD_NUM=144) eliminates TX requeue stalls */
+#define MBIM_DEFAULT_AGG_US	300	/* v68: 300us cuts burst hold timing by >3x vs 1000-2000us */
+#define MBIM_BURST_CAP_DGRAMS	16	/* v68: flush smoothly at 16 dgrams (~24KB) instead of 48 (60KB) */
+#define MBIM_BURST_CAP_BYTES	24576
 #define MBIM_DEFAULT_EXT_VER	0x0400
 #define MBIM_MAX_NDP_CHAIN	16
 
@@ -158,6 +160,19 @@ static atomic64_t g_mbim_fp_fallback = ATOMIC64_INIT(0);
 
 extern int gnm_ccmni_tx_fastpath(struct sk_buff *skb) __attribute__((weak));
 
+/* v68: refresh conntrack timeout on fast-path packets so active WebSockets,
+ * persistent TCP APIs, and UDP/QUIC/audio streams are never killed by expiry.
+ */
+static inline void gnm_mbim_ct_keepalive(struct nf_conn *ct,
+					 struct sk_buff *skb, u8 proto)
+{
+	unsigned long extra = (proto == IPPROTO_TCP) ?
+			      (86400UL * HZ) : (600UL * HZ);
+
+	if ((long)(ct->timeout - nfct_time_stamp) < (long)(extra >> 1))
+		nf_ct_refresh(ct, skb, extra);
+}
+
 static int gnm_mbim_fastpath_tx(struct sk_buff *skb)
 {
 	struct iphdr *iph;
@@ -229,6 +244,7 @@ static int gnm_mbim_fastpath_tx(struct sk_buff *skb)
 	}
 	new_src = reply->dst.u3.ip;
 	new_sport = reply->dst.u.all;
+	gnm_mbim_ct_keepalive(ct, skb, iph->protocol);
 	nf_ct_put(ct);
 
 	/* Re-check rmnet0 headroom/readiness via dry-run? No: mutate only after checks pass. */
@@ -1317,11 +1333,13 @@ static netdev_tx_t mbim_net_xmit(struct sk_buff *skb, struct net_device *net)
 
 	agg_us = mbim->agg_us;
 	if (!flush_req) {
-		/* v67: Zero-latency FIFO flush for idle pipe, agg=0, music/broadcast/DSCP-RT,
-		 * small UDP/RTP/VoIP, ICMP, TCP control, or full NTB.
+		/* v67/v68: Zero-latency FIFO flush for idle pipe, agg=0, RT/DSCP/music,
+		 * small UDP/RTP/VoIP, ICMP, TCP control, OR smooth anti-burst cap (16 dgrams / 24KB).
 		 */
 		if (mbim->tx_in_flight == 0 || agg_us == 0 || is_rt ||
 		    mbim->tx_cur_count >= max_dgrams ||
+		    mbim->tx_cur_count >= MBIM_BURST_CAP_DGRAMS ||
+		    mbim->tx_cur_data_end >= MBIM_BURST_CAP_BYTES ||
 		    ALIGN(mbim->tx_cur_data_end, 4) + MBIM_DEFAULT_MTU > max_ntb) {
 			hrtimer_try_to_cancel(&mbim->tx_timer);
 			flush_req = mbim_tx_detach_locked(mbim, &flush_len);
@@ -1450,6 +1468,7 @@ int gnm_mbim_fastpath_rx(struct sk_buff *skb)
 	}
 	new_dst = orig->src.u3.ip;
 	new_dport = orig->src.u.all;
+	gnm_mbim_ct_keepalive(ct, skb, iph->protocol);
 	nf_ct_put(ct);
 
 	/* Trim tail padding if carrier padded past iph->tot_len */
