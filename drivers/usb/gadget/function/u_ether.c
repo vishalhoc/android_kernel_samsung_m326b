@@ -118,12 +118,12 @@ static inline int qlen(struct usb_gadget *gadget, unsigned qmult)
 {
 	if (gadget_is_dualspeed(gadget) && (gadget->speed == USB_SPEED_HIGH ||
 					    gadget->speed == USB_SPEED_SUPER)) {
-		/* v66: clamp strictly below MTK mtu3 MAX_GPD_NUM (144) so
+		/* v69: clamp strictly below MTK mtu3 MAX_GPD_NUM (256) so
 		 * mtu3_prepare_transfer() never returns -EAGAIN and drops NTBs.
 		 */
 		int q = (int)(qmult * DEFAULT_QLEN);
 
-		return q > 128 ? 128 : q;
+		return q > 224 ? 224 : q;
 	}
 	return DEFAULT_QLEN;
 }
@@ -671,6 +671,8 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 	}
 
 	if (dev->port_usb->multi_pkt_xfer && !req->context) {
+		bool send_agg = false;
+
 		dev->no_tx_req_used--;
 		req->length = 0;
 		in = dev->port_usb->in_ep;
@@ -683,10 +685,10 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 			/* TX OUT OF ORDER FIX */
 			dev->tx_skb_hold_count = 0;
 			dev->no_tx_req_used++;
-			sending_aggregation = true;
+			send_agg = true;
 		}
 		spin_unlock(&dev->req_lock);
-		if (sending_aggregation) {
+		if (send_agg) {
 			length = new_req->length;
 
 			/* NCM requires no zlp if transfer is dwNtbInMaxSize */
@@ -710,7 +712,6 @@ static void tx_complete(struct usb_ep *ep, struct usb_request *req)
 
 			new_req->length = length;
 			retval = usb_ep_queue(in, new_req, GFP_ATOMIC);
-			sending_aggregation = false;
 			switch (retval) {
 			default:
 				U_ETHER_DBG("%s - tx qerr %d\n", __func__, retval);

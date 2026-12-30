@@ -245,7 +245,9 @@ static void mtu3_intr_enable(struct mtu3 *mtu)
 	mtu3_writel(mbase, U3D_LV1IESR, value);
 
 	/* Enable U2 common USB interrupts */
-	value = SUSPEND_INTR | RESUME_INTR | RESET_INTR | LPM_RESUME_INTR | LPM_INTR;
+	value = SUSPEND_INTR | RESUME_INTR | RESET_INTR;
+	if (!g_disable_u2_lpm)
+		value |= LPM_RESUME_INTR | LPM_INTR;
 	mtu3_writel(mbase, U3D_COMMON_USB_INTR_ENABLE, value);
 
 	if (mtu->is_u3_ip) {
@@ -420,12 +422,15 @@ int mtu3_config_ep(struct mtu3 *mtu, struct mtu3_ep *mep,
 			mtu3_readl(mbase, MU3D_EP_RXCR2(epnum)));
 	}
 
-	/* L1 Exit Check Enable except ISOC OUT EP*/
-	if (!((mep->type == USB_ENDPOINT_XFER_ISOC) && !(mep->is_in)))
-		mtu3_setbits(mbase, U3D_USB2_EPCTL_LPM, L1_EXIT_EP_CHK(mep->is_in, epnum));
+	/* v69: keep bulk/gadget EPs out of USB2 L1 sleep when disable_u2_lpm is set */
+	if (!g_disable_u2_lpm) {
+		/* L1 Exit Check Enable except ISOC OUT EP*/
+		if (!((mep->type == USB_ENDPOINT_XFER_ISOC) && !(mep->is_in)))
+			mtu3_setbits(mbase, U3D_USB2_EPCTL_LPM, L1_EXIT_EP_CHK(mep->is_in, epnum));
 
-	/* Tx/Rx Initiate L1 exit if flow control is occurred before entering L1 */
-	mtu3_setbits(mbase, U3D_USB2_EPCTL_LPM_FC_CHK, L1_EXIT_EP_FC_CHK(mep->is_in, epnum));
+		/* Tx/Rx Initiate L1 exit if flow control is occurred before entering L1 */
+		mtu3_setbits(mbase, U3D_USB2_EPCTL_LPM_FC_CHK, L1_EXIT_EP_FC_CHK(mep->is_in, epnum));
+	}
 	dev_dbg(mtu->dev, "csr0:%#x, csr1:%#x, csr2:%#x\n", csr0, csr1, csr2);
 	dev_dbg(mtu->dev, "%s: %s, fifo-addr:%#x, fifo-size:%#x(%#x/%#x)\n",
 		__func__, mep->name, mep->fifo_addr, mep->fifo_size,
@@ -503,9 +508,11 @@ static void get_ep_fifo_config(struct mtu3 *mtu)
 		mtu->slot = MTU3_U2_IP_SLOT_DEFAULT;
 	}
 
-	dev_dbg(mtu->dev, "%s, TX: base-%d, limit-%d; RX: base-%d, limit-%d\n",
-		__func__, tx_fifo->base, tx_fifo->limit,
-		rx_fifo->base, rx_fifo->limit);
+	dev_info(mtu->dev, "v69 FIFO %s: TX base=%u limit=%u (%uB), RX base=%u limit=%u (%uB), default_slot=%d\n",
+		mtu->is_u3_ip ? "U3" : "U2",
+		tx_fifo->base, tx_fifo->limit, tx_fifo->limit * MTU3_EP_FIFO_UNIT,
+		rx_fifo->base, rx_fifo->limit, rx_fifo->limit * MTU3_EP_FIFO_UNIT,
+		mtu->slot);
 }
 
 void mtu3_ep0_setup(struct mtu3 *mtu)
@@ -639,10 +646,17 @@ static void mtu3_regs_init(struct mtu3 *mtu)
 	else
 		mtu3_clrbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
 
-	/* lpm entry and exit by HW */
-	mtu3_setbits(mbase, U3D_POWER_MANAGEMENT, LPM_HRWE);
-	mtu3_writel(mbase, U3D_USB2_EPCTL_LPM, L1_EXIT_EP0_CHK);
-	mtu3_writel(mbase, U3D_USB2_EPCTL_LPM_FC_CHK, L1_EXIT_EP0_FC_CHK);
+	/* lpm entry and exit by HW (disabled when disable_u2_lpm=1) */
+	if (g_disable_u2_lpm) {
+		mtu3_clrbits(mbase, U3D_POWER_MANAGEMENT,
+			LPM_HRWE | LPM_BESL_STALL | LPM_BESLD_STALL);
+		mtu3_writel(mbase, U3D_USB2_EPCTL_LPM, 0);
+		mtu3_writel(mbase, U3D_USB2_EPCTL_LPM_FC_CHK, 0);
+	} else {
+		mtu3_setbits(mbase, U3D_POWER_MANAGEMENT, LPM_HRWE);
+		mtu3_writel(mbase, U3D_USB2_EPCTL_LPM, L1_EXIT_EP0_CHK);
+		mtu3_writel(mbase, U3D_USB2_EPCTL_LPM_FC_CHK, L1_EXIT_EP0_FC_CHK);
+	}
 }
 
 static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
@@ -666,19 +680,23 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	switch (speed) {
 	case MTU3_SPEED_FULL:
 		udev_speed = USB_SPEED_FULL;
-		/*BESLCK = 4 < BESLCK_U3 = 10 < BESLDCK = 15 */
-		mtu3_writel(mbase, U3D_USB20_LPM_PARAMETER, LPM_BESLDCK(0xf)
-				| LPM_BESLCK(4) | LPM_BESLCK_U3(0xa));
-		mtu3_setbits(mbase, U3D_POWER_MANAGEMENT,
-				LPM_BESL_STALL | LPM_BESLD_STALL);
+		if (!g_disable_u2_lpm) {
+			/*BESLCK = 4 < BESLCK_U3 = 10 < BESLDCK = 15 */
+			mtu3_writel(mbase, U3D_USB20_LPM_PARAMETER, LPM_BESLDCK(0xf)
+					| LPM_BESLCK(4) | LPM_BESLCK_U3(0xa));
+			mtu3_setbits(mbase, U3D_POWER_MANAGEMENT,
+					LPM_BESL_STALL | LPM_BESLD_STALL);
+		}
 		break;
 	case MTU3_SPEED_HIGH:
 		udev_speed = USB_SPEED_HIGH;
-		/*BESLCK = 4 < BESLCK_U3 = 10 < BESLDCK = 15 */
-		mtu3_writel(mbase, U3D_USB20_LPM_PARAMETER, LPM_BESLDCK(0xf)
-				| LPM_BESLCK(4) | LPM_BESLCK_U3(0xa));
-		mtu3_setbits(mbase, U3D_POWER_MANAGEMENT,
-				LPM_BESL_STALL | LPM_BESLD_STALL);
+		if (!g_disable_u2_lpm) {
+			/*BESLCK = 4 < BESLCK_U3 = 10 < BESLDCK = 15 */
+			mtu3_writel(mbase, U3D_USB20_LPM_PARAMETER, LPM_BESLDCK(0xf)
+					| LPM_BESLCK(4) | LPM_BESLCK_U3(0xa));
+			mtu3_setbits(mbase, U3D_POWER_MANAGEMENT,
+					LPM_BESL_STALL | LPM_BESLD_STALL);
+		}
 		break;
 	case MTU3_SPEED_SUPER:
 		udev_speed = USB_SPEED_SUPER;

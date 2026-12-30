@@ -215,7 +215,13 @@ static int mtu3_ep_enable(struct mtu3_ep *mep)
 	mep->ep.comp_desc = comp_desc;
 
 	/* slot mainly affects bulk/isoc transfer, so ignore int */
-	mep->slot = usb_endpoint_xfer_int(desc) ? 0 : mtu->slot;
+	if (usb_endpoint_xfer_int(desc)) {
+		mep->slot = 0;
+	} else if (!mtu->is_u3_ip && g_u2_slot > 0) {
+		mep->slot = clamp_val((int)g_u2_slot, 1, 3);
+	} else {
+		mep->slot = mtu->slot;
+	}
 
 	#ifdef CONFIG_USB_MTU3_PLAT_PHONE
 	if (is_saving_mode()) {
@@ -230,7 +236,18 @@ static int mtu3_ep_enable(struct mtu3_ep *mep)
 	}
 	#endif
 
-	ret = mtu3_config_ep(mtu, mep, interval, burst, mult);
+	/* v69: auto-fallback to lower slot if FIFO SRAM cannot fit */
+	do {
+		ret = mtu3_config_ep(mtu, mep, interval, burst, mult);
+		if (ret == -EOVERFLOW && mep->slot > 1) {
+			dev_info(mtu->dev, "v69 EP%d(%s) slot=%d FIFO overflow, trying %d\n",
+				mep->epnum, mep->is_in ? "in" : "out",
+				mep->slot, mep->slot - 1);
+			mep->slot--;
+		} else {
+			break;
+		}
+	} while (1);
 	if (ret < 0)
 		return ret;
 

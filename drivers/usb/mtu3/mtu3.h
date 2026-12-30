@@ -98,6 +98,9 @@ struct mtu3_request;
 		VBUS_FALL_INTR)
 /*Set the debug level at musb_core.c*/
 extern u32 debug_level;
+extern bool g_disable_u2_lpm;
+extern bool g_qmu_cs_disable;
+extern unsigned int g_u2_slot;
 #define mtu3_printk(level, fmt, args...) do { \
 			if (debug_level >= level) { \
 				pr_notice("[MTU3]" fmt, ## args); \
@@ -353,6 +356,7 @@ struct mtu3_ep {
 	u8 is_in;
 	u16 maxp;
 	int slot;
+	bool qmu_cs_en;
 	u32 fifo_size;
 	u32 fifo_addr;
 	u32 fifo_seg_size;

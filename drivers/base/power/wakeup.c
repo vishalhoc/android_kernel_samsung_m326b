@@ -1163,9 +1163,10 @@ static void print_wakeup_source_active(
 		active_time = ktime_set(0, 0);
 	}
 
-	pr_info("%s: active_count(%lu), active_time(%lld), total_time(%lld)\n",
-			ws->name, active_count,
-			ktime_to_ms(active_time), ktime_to_ms(total_time));
+	if (strcmp(ws->name, "musb-hdrc") != 0)
+		pr_info("%s: active_count(%lu), active_time(%lld), total_time(%lld)\n",
+				ws->name, active_count,
+				ktime_to_ms(active_time), ktime_to_ms(total_time));
 
 	spin_unlock_irqrestore(&ws->lock, flags);
 }

@@ -29,10 +29,23 @@
 #include <mt-plat/mtk_boot_common.h>
 #endif
 
-u32 debug_level = K_EMERG | K_ALET | K_CRIT;
+u32 debug_level = K_EMERG;
 
 module_param(debug_level, int, 0644);
 MODULE_PARM_DESC(debug_level, "Debug Print Log Lvl");
+
+/* v69: USB 2.0 low-latency & QMU tuning knobs */
+bool g_disable_u2_lpm = true;
+module_param_named(disable_u2_lpm, g_disable_u2_lpm, bool, 0644);
+MODULE_PARM_DESC(disable_u2_lpm, "Disable USB2 L1 LPM sleep latency on gadget EPs");
+
+bool g_qmu_cs_disable = false;
+module_param_named(qmu_cs_disable, g_qmu_cs_disable, bool, 0644);
+MODULE_PARM_DESC(qmu_cs_disable, "Skip QMU GPD 16B software checksum (takes effect on EP start)");
+
+unsigned int g_u2_slot = 2;
+module_param_named(u2_slot, g_u2_slot, uint, 0644);
+MODULE_PARM_DESC(u2_slot, "USB2 EP multi-buffering slot (1=double, 2=triple, 3=quad; auto-fallback)");
 
 /*
  * USB Speed Mode

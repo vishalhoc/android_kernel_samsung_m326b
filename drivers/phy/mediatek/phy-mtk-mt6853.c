@@ -418,6 +418,11 @@ reg_done:
 	usb_enable_clock(phy_drv, false);
 }
 
+/* v69: optional USB2 TX eye pre-emphasis override (-1=DTB default, 0..3) */
+static int u2_enhance = -1;
+module_param(u2_enhance, int, 0644);
+MODULE_PARM_DESC(u2_enhance, "Override USB2 PHY enhance TX eye pre-emphasis (-1=DTB, 0..3)");
+
 static void usb_phy_tuning(struct mtk_phy_instance *instance)
 {
 	struct mtk_phy_tuning *pdata, *data;
@@ -425,13 +430,19 @@ static void usb_phy_tuning(struct mtk_phy_instance *instance)
 
 	pdata = instance->phy_tuning;
 	for (i = 0; i < instance->phy_data_cnt; i++) {
+		u32 val;
+
 		data = &pdata[i];
+		val = data->value;
+		if (u2_enhance >= 0 && u2_enhance <= 3 &&
+		    data->name && strcmp(data->name, "enhance") == 0)
+			val = (u32)u2_enhance;
 		u3phywrite32(SSUSB_SIFSLV_U2PHY_COM_BASE + data->offset,
 			data->shift, data->mask << data->shift,
-			data->value);
+			val);
 
 		pr_info("%s, %s device 0x%x\n",
-			__func__, data->name, data->value);
+			__func__, data->name, val);
 	}
 
 	phy_printk(K_INFO, "%s - SSUSB TX EYE Tuning\n", __func__);

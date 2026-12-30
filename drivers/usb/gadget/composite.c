@@ -720,7 +720,9 @@ static int bos_desc(struct usb_composite_dev *cdev)
 	usb_ext->bLength = USB_DT_USB_EXT_CAP_SIZE;
 	usb_ext->bDescriptorType = USB_DT_DEVICE_CAPABILITY;
 	usb_ext->bDevCapabilityType = USB_CAP_TYPE_EXT;
-	usb_ext->bmAttributes = cpu_to_le32(USB_LPM_SUPPORT | USB_BESL_SUPPORT);
+	/* v69: do not advertise LPM/BESL on non-SuperSpeed USB 2.0 gadgets */
+	usb_ext->bmAttributes = gadget_is_superspeed(cdev->gadget) ?
+		cpu_to_le32(USB_LPM_SUPPORT | USB_BESL_SUPPORT) : 0;
 
 	/*
 	 * The Superspeed USB Capability descriptor shall be implemented by all
@@ -1763,7 +1765,8 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
 				value = min(w_length, (u16) value);
 			break;
 		case USB_DT_BOS:
-			if (gadget_is_superspeed(gadget)) {
+			if (gadget_is_superspeed(gadget) ||
+			    le16_to_cpu(cdev->desc.bcdUSB) >= 0x0201) {
 				value = bos_desc(cdev);
 				value = min(w_length, (u16) value);
 			}
@@ -2117,7 +2120,9 @@ check_value:
 	}
 
 done:
-	if (value < 0) {
+	if (value < 0 &&
+	    !(value == -EOPNOTSUPP && ctrl->bRequest == USB_REQ_GET_DESCRIPTOR &&
+	      (w_value >> 8) == USB_DT_BOS)) {
 		if (__ratelimit(&ratelimit)) {
 			INFO(cdev, "[rlimit]val:%d,bReqType:%x,bReq:%x\n",
 					value,

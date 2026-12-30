@@ -223,7 +223,12 @@ static int mtu3_prepare_tx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	if (req->zero)
 		gpd->ext_flag |= GPD_EXT_FLAG_ZLP;
 
-	gpd->chksum = qmu_calc_checksum((u8 *)gpd);
+	if (mep->qmu_cs_en) {
+		gpd->chksum = qmu_calc_checksum((u8 *)gpd);
+	} else {
+		gpd->chksum = 0;
+		wmb(); /* ensure GPD fields hit memory before HWO=1 */
+	}
 	gpd->flag |= GPD_FLAGS_HWO;
 
 	mreq->gpd = gpd;
@@ -262,7 +267,12 @@ static int mtu3_prepare_rx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	}
 
 	gpd->next_gpd = cpu_to_le32((u32)gpd_virt_to_dma(ring, enq));
-	gpd->chksum = qmu_calc_checksum((u8 *)gpd);
+	if (mep->qmu_cs_en) {
+		gpd->chksum = qmu_calc_checksum((u8 *)gpd);
+	} else {
+		gpd->chksum = 0;
+		wmb(); /* ensure GPD fields hit memory before HWO=1 */
+	}
 	gpd->flag |= GPD_FLAGS_HWO;
 
 	mreq->gpd = gpd;
@@ -290,7 +300,11 @@ int mtu3_qmu_start(struct mtu3_ep *mep)
 		/* set QMU start address */
 		mtu3_writel(mbase, USB_QMU_TQSAR(mep->epnum), ring->dma);
 		mtu3_setbits(mbase, MU3D_EP_TXCR0(mep->epnum), TX_DMAREQEN);
-		mtu3_setbits(mbase, U3D_QCR0, QMU_TX_CS_EN(epnum));
+		mep->qmu_cs_en = !g_qmu_cs_disable;
+		if (mep->qmu_cs_en)
+			mtu3_setbits(mbase, U3D_QCR0, QMU_TX_CS_EN(epnum));
+		else
+			mtu3_clrbits(mbase, U3D_QCR0, QMU_TX_CS_EN(epnum));
 		/* send zero length packet according to ZLP flag in GPD */
 		mtu3_setbits(mbase, U3D_QCR1, QMU_TX_ZLP(epnum));
 		mtu3_writel(mbase, U3D_TQERRIESR0,
@@ -305,7 +319,11 @@ int mtu3_qmu_start(struct mtu3_ep *mep)
 	} else {
 		mtu3_writel(mbase, USB_QMU_RQSAR(mep->epnum), ring->dma);
 		mtu3_setbits(mbase, MU3D_EP_RXCR0(mep->epnum), RX_DMAREQEN);
-		mtu3_setbits(mbase, U3D_QCR0, QMU_RX_CS_EN(epnum));
+		mep->qmu_cs_en = !g_qmu_cs_disable;
+		if (mep->qmu_cs_en)
+			mtu3_setbits(mbase, U3D_QCR0, QMU_RX_CS_EN(epnum));
+		else
+			mtu3_clrbits(mbase, U3D_QCR0, QMU_RX_CS_EN(epnum));
 		/* don't expect ZLP */
 		mtu3_clrbits(mbase, U3D_QCR3, QMU_RX_ZLP(epnum));
 		/* move to next GPD when receive ZLP */
