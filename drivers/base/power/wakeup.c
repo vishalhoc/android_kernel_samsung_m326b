@@ -1163,7 +1163,7 @@ static void print_wakeup_source_active(
 		active_time = ktime_set(0, 0);
 	}
 
-	if (strcmp(ws->name, "musb-hdrc") != 0)
+	if (ws->name && strcmp(ws->name, "musb-hdrc") != 0)
 		pr_info("%s: active_count(%lu), active_time(%lld), total_time(%lld)\n",
 				ws->name, active_count,
 				ktime_to_ms(active_time), ktime_to_ms(total_time));
@@ -1177,14 +1177,15 @@ static void print_wakeup_source_active(
 int wakeup_sources_stats_active(void)
 {
 	struct wakeup_source *ws;
+	int srcuidx;
 
 	pr_info("Active wake lock:\n");
 
-	rcu_read_lock();
+	srcuidx = srcu_read_lock(&wakeup_srcu);
 	list_for_each_entry_rcu(ws, &wakeup_sources, entry)
 		if (ws->active)
 			print_wakeup_source_active(ws);
-	rcu_read_unlock();
+	srcu_read_unlock(&wakeup_srcu, srcuidx);
 
 	return 0;
 }

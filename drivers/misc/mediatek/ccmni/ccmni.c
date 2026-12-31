@@ -1521,15 +1521,25 @@ extern int gnm_ncm_fastpath_rx(struct sk_buff *skb) __attribute__((weak));
  * Always consumes skb when returning 0; returns -1 without touching skb if unavailable.
  * Preserves MODEM_CAP_DATA_ACK_DVD ACK priority queueing via ccmni_start_xmit().
  */
+/*
+ * v75: Dynamic Dual-SIM internet ccmni index for fast-path
+ * (0 = rmnet0/SIM1, 4 = rmnet4/SIM2, -1 = disable).
+ */
+static int fastpath_ccmni_idx = 0;
+module_param(fastpath_ccmni_idx, int, 0644);
+MODULE_PARM_DESC(fastpath_ccmni_idx, "Active internet ccmni index for USB fast-path (-1=off, 0=rmnet0, 4=rmnet4)");
+
 int gnm_ccmni_tx_fastpath(struct sk_buff *skb)
 {
 	struct ccmni_ctl_block *ctlb = ccmni_ctl_blk[0];
 	struct ccmni_instance *ccmni;
 	struct net_device *dev;
+	int fp_idx = READ_ONCE(fastpath_ccmni_idx);
 
-	if (unlikely(!skb || !ctlb || !ctlb->ccci_ops))
+	if (unlikely(!skb || !ctlb || !ctlb->ccci_ops || fp_idx < 0 ||
+		     fp_idx >= ctlb->ccci_ops->ccmni_num))
 		return -1;
-	ccmni = ctlb->ccmni_inst[0];
+	ccmni = ctlb->ccmni_inst[fp_idx];
 	if (unlikely(!ccmni || !ccmni->dev || atomic_read(&ccmni->usage) <= 0))
 		return -1;
 	dev = ccmni->dev;
@@ -1579,8 +1589,8 @@ int ccmni_rx_list_push(int md_id, int ccmni_idx, struct list_head *head,
 	if (unlikely(!ccmni || !ccmni->dev))
 		return -1;
 
-	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim / f_ncm */
-	if (ccmni_idx == 0 && (gnm_mbim_fastpath_rx || gnm_ncm_fastpath_rx)) {
+	/* v75: Dynamic dual-SIM raw-IP shortcut: rmnet<fastpath_ccmni_idx> -> f_mbim / f_ncm */
+	if (ccmni_idx == READ_ONCE(fastpath_ccmni_idx) && (gnm_mbim_fastpath_rx || gnm_ncm_fastpath_rx)) {
 		struct list_head fp_keep;
 		struct sk_buff *fp_skb, *fp_next;
 
@@ -1685,8 +1695,8 @@ static int ccmni_rx_callback(int md_id, int ccmni_idx, struct sk_buff *skb,
 	//skb->ip_summed = CHECKSUM_NONE;
 	skb_len = skb->len;
 
-	/* Optional default-OFF raw-IP shortcut: rmnet0 (ccmni_idx == 0) -> f_mbim / f_ncm */
-	if (ccmni_idx == 0 && pkt_type == 0x40 &&
+	/* v75: Dynamic dual-SIM raw-IP shortcut: rmnet<fastpath_ccmni_idx> -> f_mbim / f_ncm */
+	if (ccmni_idx == READ_ONCE(fastpath_ccmni_idx) && pkt_type == 0x40 &&
 	    ((gnm_mbim_fastpath_rx && gnm_mbim_fastpath_rx(skb) == 0) ||
 	     (gnm_ncm_fastpath_rx && gnm_ncm_fastpath_rx(skb) == 0))) {
 		dev->stats.rx_packets++;
