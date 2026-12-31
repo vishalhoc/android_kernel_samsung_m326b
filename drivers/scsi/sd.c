@@ -44,6 +44,7 @@
 #include <linux/interrupt.h>
 #include <linux/init.h>
 #include <linux/blkdev.h>
+#include <linux/blk-mq.h>
 #include <linux/backing-dev.h>
 #include <linux/blkpg.h>
 #include <linux/delay.h>
@@ -3714,11 +3715,25 @@ static void sd_shutdown(struct device *dev)
 	}
 
 	if (!strncmp(sht->name, "ufshcd", 6)) {
-		spin_lock_irqsave(q->queue_lock, flags);
-		queue_flag_set(QUEUE_FLAG_DYING, q);
-		__blk_drain_queue(q, true);
-		queue_flag_set(QUEUE_FLAG_DEAD, q);
-		spin_unlock_irqrestore(q->queue_lock, flags);
+		if (q->mq_ops) {
+			/*
+			 * UFS uses blk-mq (CONFIG_SCSI_MQ_DEFAULT=y). Calling legacy
+			 * __blk_drain_queue() triggers WARN_ON_ONCE(q->mq_ops), enables
+			 * IRQs inside spin_lock_irqsave, and can stall reboot/recovery.
+			 */
+			blk_freeze_queue_start(q);
+			blk_mq_freeze_queue_wait_timeout(q, msecs_to_jiffies(2000));
+			spin_lock_irqsave(q->queue_lock, flags);
+			queue_flag_set(QUEUE_FLAG_DYING, q);
+			queue_flag_set(QUEUE_FLAG_DEAD, q);
+			spin_unlock_irqrestore(q->queue_lock, flags);
+		} else {
+			spin_lock_irqsave(q->queue_lock, flags);
+			queue_flag_set(QUEUE_FLAG_DYING, q);
+			__blk_drain_queue(q, true);
+			queue_flag_set(QUEUE_FLAG_DEAD, q);
+			spin_unlock_irqrestore(q->queue_lock, flags);
+		}
 	}
 }
 
