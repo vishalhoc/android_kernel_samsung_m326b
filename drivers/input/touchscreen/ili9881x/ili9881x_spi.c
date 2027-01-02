@@ -323,7 +323,7 @@ static int ili_spi_pll_clk_wakeup(void)
 	index = 3;
 	wlen += index;
 
-	ipio_memcpy(&wdata[index], wakeup, wlen, wlen);
+	ipio_memcpy(&wdata[index], wakeup, sizeof(wakeup), sizeof(wdata) - index);
 
 	input_info(true, ilits->dev, "%s Write dummy to wake up spi pll clk\n", __func__);
 	if (ilits->spi_write_then_read(ilits->spi, wdata, wlen, NULL, 0) < 0) {
