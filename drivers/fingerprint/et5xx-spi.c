@@ -1058,7 +1058,7 @@ static void et5xx_work_func_debug(struct work_struct *work)
 
 	logger = container_of(work, struct debug_logger, work_debug);
 	etspi = dev_get_drvdata(logger->dev);
-	pr_info("ldo: %d, sleep: %d, tz: %d, spi_value: 0x%x, type: %s\n",
+	pr_debug("ldo: %d, sleep: %d, tz: %d, spi_value: 0x%x, type: %s\n",
 		etspi->ldo_enabled, gpio_get_value(etspi->sleepPin),
 		etspi->tz_mode, etspi->spi_value,
 		etspi->sensortype > 0 ? etspi->chipid : sensor_status[etspi->sensortype + 2]);
